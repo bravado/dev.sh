@@ -1,0 +1,3 @@
+services:
+  dev:
+    image: registry.gitlab.com/bravado-hub/dev:${BRAVADO_DEV_VERSION:-HEAD}
