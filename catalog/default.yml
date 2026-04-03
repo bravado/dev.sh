@@ -1,0 +1,12 @@
+image: bravado/dev.sh:master
+
+x-dev:
+  requires: []
+  connection: {}
+  default_command:
+    - tmux
+    - attach
+    - -t
+    - main
+  tmux:
+    default_session: main

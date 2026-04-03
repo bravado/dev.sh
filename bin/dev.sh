@@ -1,15 +1,1415 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DOCKER_IMAGE="${DOCKER_IMAGE:-registry.gitlab.com/bravado-hub/dev}"
-GIT_BRANCH="${GIT_BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
-CONTAINER_NAME="${DEV_NAME:-$(basename "$PWD")}"
+DEV_LABEL_MANAGED_KEY="dev.managed"
+DEV_LABEL_MANAGED_VAL="true"
+DEV_LABEL_NAME_KEY="dev.name"
+DEV_LABEL_IMAGE_KEY="dev.image"
+DEV_LABEL_CATALOG_KEY="dev.catalog"
+DEV_LABEL_TAG_KEY="dev.tag"
+DEV_LABEL_ALIASES_KEY="dev.aliases"
+DEV_LABEL_DEFAULT_COMMAND_KEY="dev.default_command"
 
-docker run \
-  --rm \
-  -it \
-  --name "${CONTAINER_NAME}" \
-  -v "${PWD}:/home/app" \
-  -w /home/app \
-  "${DOCKER_IMAGE}:${GIT_BRANCH}" \
-  tmux
+DEFAULT_NETWORK="dev_default"
+PROJECT_OVERRIDE_FILE=".dev.sh.yml"
+WORKSPACE_DEFAULT_CATALOG="default"
+WORKSPACE_MOUNT_PATH="/workspace"
+CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
+
+resolve_script_path() {
+  local source="${BASH_SOURCE[0]}"
+
+  while [[ -h "$source" ]]; do
+    local dir
+    dir="$(cd -P "$(dirname "$source")" >/dev/null 2>&1 && pwd)"
+    source="$(readlink "$source")"
+    [[ "$source" == /* ]] || source="${dir}/${source}"
+  done
+
+  local dir
+  dir="$(cd -P "$(dirname "$source")" >/dev/null 2>&1 && pwd)"
+  printf '%s/%s\n' "$dir" "$(basename "$source")"
+}
+
+SCRIPT_PATH="$(resolve_script_path)"
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
+CATALOG_DIR="${SCRIPT_DIR}/../catalog"
+
+log() { printf '%s\n' "$*"; }
+warn() { printf 'WARN: %s\n' "$*" >&2; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+require_cmd() {
+  local cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1 || die "missing dependency: $cmd"
+}
+
+detect_container_engine() {
+  if [[ -n "$CONTAINER_ENGINE" ]]; then
+    require_cmd "$CONTAINER_ENGINE"
+    return
+  fi
+
+  if command -v docker >/dev/null 2>&1; then
+    CONTAINER_ENGINE="docker"
+    return
+  fi
+
+  if command -v podman >/dev/null 2>&1; then
+    CONTAINER_ENGINE="podman"
+    return
+  fi
+
+  die "missing dependency: docker or podman"
+}
+
+container_cmd() {
+  "$CONTAINER_ENGINE" "$@"
+}
+
+check_dependencies() {
+  detect_container_engine
+  require_cmd jq
+  require_cmd yq
+}
+
+normalize_name() {
+  local raw="$1"
+  raw="${raw//\//_}"
+  raw="${raw//:/_}"
+  raw="${raw//./_}"
+  printf '%s' "$raw"
+}
+
+container_exists() {
+  local name="$1"
+  container_cmd ps -a --format '{{.Names}}' | grep -Fxq "$name"
+}
+
+container_is_managed() {
+  local name="$1"
+  [[ "$(container_cmd inspect -f "{{ index .Config.Labels \"$DEV_LABEL_MANAGED_KEY\" }}" "$name" 2>/dev/null || true)" == "$DEV_LABEL_MANAGED_VAL" ]]
+}
+
+container_is_running() {
+  local name="$1"
+  [[ "$(container_cmd inspect -f '{{.State.Running}}' "$name")" == "true" ]]
+}
+
+ensure_default_network() {
+  local network="$1"
+  container_cmd network inspect "$network" >/dev/null 2>&1 || container_cmd network create "$network" >/dev/null
+}
+
+container_label_add_if_supported() {
+  local container="$1"
+  local key="$2"
+  local value="$3"
+  if container_cmd container update --help 2>/dev/null | grep -q -- '--label-add'; then
+    container_cmd container update --label-add "${key}=${value}" "$container" >/dev/null
+  fi
+}
+
+parse_volume_spec() {
+  local spec="$1"
+  local -n mount_ref="$2"
+  local -n chown_path_ref="$3"
+
+  mount_ref="$spec"
+  chown_path_ref=""
+
+  if [[ "$mount_ref" == *:chown ]]; then
+    mount_ref="${mount_ref%:chown}"
+    local src dst rest
+    IFS=':' read -r src dst rest <<<"$mount_ref"
+    [[ -n "$dst" ]] || die "':chown' requires a named volume source (expected <volume>:/target[:opts]:chown): $spec"
+
+    # Support :chown only for named local volumes, not bind/path sources.
+    if [[ "$src" == /* || "$src" == ./* || "$src" == ../* || "$src" == "~"* || "$src" == *"/"* || "$src" =~ ^[A-Za-z]:[\\/].* ]]; then
+      die "':chown' is only supported for named volumes, not host paths: $spec"
+    fi
+
+    chown_path_ref="$dst"
+  fi
+}
+
+split_image() {
+  local image="$1"
+  local name="${image}"
+  local tag=""
+
+  if [[ "${image##*/}" == *:* ]]; then
+    name="${image%:*}"
+    tag="${image##*:}"
+  fi
+
+  printf '%s\t%s\n' "$name" "$tag"
+}
+
+image_uses_dev_sh_basename() {
+  local image_ref="$1"
+  local image_name image_tag
+  IFS=$'\t' read -r image_name image_tag < <(split_image "$image_ref")
+  [[ "${image_name##*/}" == "dev.sh" ]]
+}
+
+container_uses_dev_sh_image() {
+  local container="$1"
+  local image_ref
+  image_ref="$(container_cmd inspect -f '{{.Config.Image}}' "$container" 2>/dev/null || true)"
+  [[ -n "$image_ref" ]] || return 1
+  image_uses_dev_sh_basename "$image_ref"
+}
+
+exec_in_container_from_command_json() {
+  local container="$1"
+  local command_json="$2"
+
+  local cmd_type
+  cmd_type="$(jq -r 'type' <<<"$command_json")"
+
+  if [[ "$cmd_type" == "string" ]]; then
+    local cmd
+    cmd="$(jq -r '.' <<<"$command_json")"
+    container_cmd exec -it "$container" bash -lc "$cmd"
+    return 0
+  fi
+
+  if [[ "$cmd_type" == "array" ]]; then
+    local -a cmd_parts=()
+    local part
+    while IFS= read -r part; do
+      cmd_parts+=("$part")
+    done < <(jq -r '.[]' <<<"$command_json")
+
+    [[ ${#cmd_parts[@]} -gt 0 ]] || return 1
+    container_cmd exec -it "$container" "${cmd_parts[@]}"
+    return 0
+  fi
+
+  return 1
+}
+
+catalog_path_for_service() {
+  local service="$1"
+  printf '%s/%s.yml' "$CATALOG_DIR" "$service"
+}
+
+load_catalog_json() {
+  local path="$1"
+  if [[ -f "$path" ]]; then
+    yq eval -o=json '.' "$path"
+  else
+    printf '{}\n'
+  fi
+}
+
+expand_env_placeholders() {
+  local input="$1"
+  local output=""
+  local rest="$input"
+
+  while [[ "$rest" =~ (\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*) ]]; do
+    local token="${BASH_REMATCH[1]}"
+    local prefix="${rest%%"$token"*}"
+    output+="$prefix"
+
+    local var_name="$token"
+    var_name="${var_name#\$\{}"
+    var_name="${var_name#\$}"
+    var_name="${var_name%\}}"
+
+    output+="${!var_name-}"
+    rest="${rest#*"$token"}"
+  done
+
+  output+="$rest"
+  printf '%s\n' "$output"
+}
+
+expand_env_in_json_strings() {
+  local input_json="$1"
+  local output_json="$input_json"
+
+  local path_b64 value_b64
+  while IFS=$'\t' read -r path_b64 value_b64; do
+    [[ -n "$path_b64" ]] || continue
+
+    local path_json value_raw expanded_value
+    path_json="$(printf '%s' "$path_b64" | base64 --decode)"
+    value_raw="$(printf '%s' "$value_b64" | base64 --decode)"
+    expanded_value="$(expand_env_placeholders "$value_raw")"
+
+    output_json="$(
+      jq -cn \
+        --argjson doc "$output_json" \
+        --argjson p "$path_json" \
+        --arg v "$expanded_value" \
+        '$doc | setpath($p; $v)'
+    )"
+  done < <(
+    jq -r '
+      paths(type == "string") as $p
+      | [($p | @json | @base64), (getpath($p) | @base64)]
+      | @tsv
+    ' <<<"$input_json"
+  )
+
+  printf '%s\n' "$output_json"
+}
+
+load_project_override_json_for_dir() {
+  local start_dir="${1:-$PWD}"
+  start_dir="$(cd "$start_dir" && pwd)"
+
+  local -a override_files=()
+  local dir="$start_dir"
+  while true; do
+    local candidate="${dir}/${PROJECT_OVERRIDE_FILE}"
+    if [[ -f "$candidate" ]]; then
+      override_files+=("$candidate")
+    fi
+
+    [[ "$dir" == "/" ]] && break
+    dir="$(dirname "$dir")"
+  done
+
+  local merged='{}'
+  local i
+  for ((i=${#override_files[@]}-1; i>=0; i--)); do
+    local json_part expanded_json_part
+    json_part="$(yq eval -o=json '.' "${override_files[$i]}")"
+    expanded_json_part="$(expand_env_in_json_strings "$json_part")"
+    merged="$(merge_json_objects "$merged" "$expanded_json_part")"
+  done
+
+  printf '%s\n' "$merged"
+}
+
+load_project_override_json() {
+  load_project_override_json_for_dir "$PWD"
+}
+
+merge_json_objects() {
+  local base="$1"
+  local override="$2"
+  jq -cn --argjson a "$base" --argjson b "$override" '$a * $b' | jq -c '.'
+}
+
+resolve_catalog_for_target() {
+  local mode="$1"
+  local target="$2"
+
+  if [[ "$mode" == "workspace" ]]; then
+    local default_catalog
+    default_catalog="$(catalog_path_for_service "$WORKSPACE_DEFAULT_CATALOG")"
+    [[ -f "$default_catalog" ]] || die "missing workspace catalog: $default_catalog"
+    printf '%s\n' "$default_catalog"
+    return
+  fi
+
+  local base_target="$target"
+  local tag_ignored
+  IFS=$'\t' read -r base_target tag_ignored < <(split_image "$target")
+
+  if [[ "$base_target" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    local service_catalog
+    service_catalog="$(catalog_path_for_service "$base_target")"
+    if [[ -f "$service_catalog" ]]; then
+      printf '%s\n' "$service_catalog"
+      return
+    fi
+  fi
+
+  local default_catalog
+  default_catalog="$(catalog_path_for_service "$WORKSPACE_DEFAULT_CATALOG")"
+  if [[ -f "$default_catalog" ]]; then
+    printf '%s\n' "$default_catalog"
+    return
+  fi
+
+  printf '%s\n' ""
+}
+
+resolve_final_image() {
+  local target_image="$1"
+  local catalog_image="$2"
+
+  local input_name input_tag
+  local catalog_name catalog_tag
+
+  IFS=$'\t' read -r input_name input_tag < <(split_image "$target_image")
+
+  if [[ -n "$catalog_image" && "$catalog_image" != "null" ]]; then
+    IFS=$'\t' read -r catalog_name catalog_tag < <(split_image "$catalog_image")
+  else
+    catalog_name=""
+    catalog_tag=""
+  fi
+
+  local final_name="${catalog_name:-$input_name}"
+  local final_tag=""
+
+  if [[ -n "$input_tag" ]]; then
+    final_tag="$input_tag"
+  elif [[ -n "$catalog_tag" ]]; then
+    final_tag="$catalog_tag"
+  else
+    final_tag="latest"
+  fi
+
+  printf '%s:%s\n' "$final_name" "$final_tag"
+}
+
+get_container_aliases_csv() {
+  local container="$1"
+  container_cmd inspect "$container" 2>/dev/null | jq -r '
+    .[0] as $c
+    | ($c.Name | ltrimstr("/")) as $name
+    | [ $c.NetworkSettings.Networks[]?.Aliases[]? | select(. != $name) ]
+    | unique
+    | join(",")
+  ' || true
+}
+
+aliases_csv_to_array() {
+  local csv="$1"
+  local -n out_ref="$2"
+  out_ref=()
+
+  [[ -n "$csv" ]] || return 0
+  IFS=',' read -r -a out_ref <<<"$csv"
+  return 0
+}
+
+array_to_aliases_csv() {
+  local -a values=("$@")
+  local joined=""
+  local item
+
+  for item in "${values[@]}"; do
+    [[ -n "$item" ]] || continue
+    if [[ -z "$joined" ]]; then
+      joined="$item"
+    else
+      joined+=",$item"
+    fi
+  done
+
+  printf '%s\n' "$joined"
+}
+
+find_container_by_alias() {
+  local alias="$1"
+  local name aliases_csv
+
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    aliases_csv="$(get_container_aliases_csv "$name")"
+    [[ -n "$aliases_csv" ]] || continue
+
+    local aliases
+    IFS=',' read -r -a aliases <<<"$aliases_csv"
+
+    local a
+    for a in "${aliases[@]}"; do
+      if [[ "$a" == "$alias" ]]; then
+        printf '%s\n' "$name"
+        return 0
+      fi
+    done
+  done < <(container_cmd ps -a --filter "label=${DEV_LABEL_MANAGED_KEY}=${DEV_LABEL_MANAGED_VAL}" --format '{{.Names}}')
+
+  return 1
+}
+
+resolve_container_identifier() {
+  local identifier="$1"
+
+  if container_exists "$identifier" && container_is_managed "$identifier"; then
+    printf '%s\n' "$identifier"
+    return
+  fi
+
+  local by_alias
+  if by_alias="$(find_container_by_alias "$identifier")"; then
+    printf '%s\n' "$by_alias"
+    return
+  fi
+
+  die "managed container not found for identifier: $identifier"
+}
+
+maybe_resolve_container_identifier() {
+  local identifier="$1"
+
+  if container_exists "$identifier" && container_is_managed "$identifier"; then
+    printf '%s\n' "$identifier"
+    return 0
+  fi
+
+  local by_alias
+  if by_alias="$(find_container_by_alias "$identifier")"; then
+    printf '%s\n' "$by_alias"
+    return 0
+  fi
+
+  return 1
+}
+
+assert_alias_unique() {
+  local alias="$1"
+  local existing
+
+  if existing="$(find_container_by_alias "$alias")"; then
+    die "alias '$alias' already exists on container '$existing'"
+  fi
+}
+
+get_container_networks() {
+  local container="$1"
+  container_cmd inspect "$container" | jq -r '.[0].NetworkSettings.Networks | keys[]'
+}
+
+reconnect_container_network_with_aliases() {
+  local container="$1"
+  local network="$2"
+  local aliases_csv="$3"
+
+  local -a aliases=()
+  aliases_csv_to_array "$aliases_csv" aliases
+
+  container_cmd network disconnect "$network" "$container" >/dev/null
+
+  local -a args=("$CONTAINER_ENGINE" network connect)
+  args+=(--alias "$container")
+
+  local a
+  for a in "${aliases[@]}"; do
+    [[ -n "$a" ]] || continue
+    args+=(--alias "$a")
+  done
+
+  args+=("$network" "$container")
+  "${args[@]}" >/dev/null
+}
+
+reconnect_all_networks_for_aliases() {
+  local container="$1"
+  local aliases_csv="$2"
+  local network
+
+  while IFS= read -r network; do
+    [[ -n "$network" ]] || continue
+    reconnect_container_network_with_aliases "$container" "$network" "$aliases_csv"
+  done < <(get_container_networks "$container")
+}
+
+label_update_aliases() {
+  local container="$1"
+  local aliases_csv="$2"
+  container_label_add_if_supported "$container" "$DEV_LABEL_ALIASES_KEY" "$aliases_csv"
+}
+
+add_alias_to_container() {
+  local container="$1"
+  local alias="$2"
+
+  [[ "$alias" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid alias: $alias"
+  assert_alias_unique "$alias"
+
+  local current_csv
+  current_csv="$(get_container_aliases_csv "$container")"
+  local aliases=()
+  aliases_csv_to_array "$current_csv" aliases
+
+  local existing
+  for existing in "${aliases[@]}"; do
+    [[ "$existing" != "$alias" ]] || die "alias '$alias' already attached to '$container'"
+  done
+
+  aliases+=("$alias")
+  local updated_csv
+  updated_csv="$(array_to_aliases_csv "${aliases[@]}")"
+
+  label_update_aliases "$container" "$updated_csv"
+  reconnect_all_networks_for_aliases "$container" "$updated_csv"
+}
+
+remove_alias_from_container() {
+  local container="$1"
+  local alias="$2"
+  local current_csv
+  current_csv="$(get_container_aliases_csv "$container")"
+
+  local aliases=()
+  aliases_csv_to_array "$current_csv" aliases
+
+  local updated=()
+  local found="false"
+  local a
+  for a in "${aliases[@]}"; do
+    if [[ "$a" == "$alias" ]]; then
+      found="true"
+      continue
+    fi
+    updated+=("$a")
+  done
+
+  [[ "$found" == "true" ]] || die "alias '$alias' not found on '$container'"
+
+  local updated_csv
+  updated_csv="$(array_to_aliases_csv "${updated[@]}")"
+  label_update_aliases "$container" "$updated_csv"
+  reconnect_all_networks_for_aliases "$container" "$updated_csv"
+}
+
+print_ps() {
+  printf '%-22s %-30s %-10s %s\n' "NAME" "IMAGE" "STATUS" "ALIASES"
+
+  local name
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+
+    local image status aliases
+    image="$(container_cmd inspect -f '{{.Config.Image}}' "$name")"
+    status="$(container_cmd inspect -f '{{.State.Status}}' "$name")"
+    aliases="$(get_container_aliases_csv "$name")"
+
+    printf '%-22s %-30s %-10s %s\n' "$name" "$image" "$status" "$aliases"
+  done < <(container_cmd ps -a --filter "label=${DEV_LABEL_MANAGED_KEY}=${DEV_LABEL_MANAGED_VAL}" --format '{{.Names}}' | sort)
+}
+
+render_template_with_context() {
+  local template="$1"
+  local context_json="$2"
+  local output="$template"
+
+  local key value
+  while IFS=$'\t' read -r key value; do
+    [[ -n "$key" ]] || continue
+    output="${output//\{\{$key\}\}/$value}"
+  done < <(
+    jq -r '
+      paths(scalars) as $p
+      | [($p[-1] | tostring), (getpath($p) | tostring)]
+      | @tsv
+    ' <<<"$context_json"
+  )
+
+  printf '%s\n' "$output"
+}
+
+print_info() {
+  local identifier="$1"
+  local container
+  container="$(resolve_container_identifier "$identifier")"
+
+  local inspect
+  inspect="$(container_cmd inspect "$container")"
+
+  local image status
+  image="$(jq -r '.[0].Config.Image' <<<"$inspect")"
+  status="$(jq -r '.[0].State.Status' <<<"$inspect")"
+
+  printf 'Container: %s\n' "$container"
+  printf 'Image: %s\n' "$image"
+  printf 'Status: %s\n\n' "$status"
+
+  printf 'Ports:\n'
+  local ports
+  ports="$(jq -r '
+    .[0].NetworkSettings.Ports
+    | to_entries[]?
+    | if .value == null then
+        "  \(.key) -> unpublished"
+      else
+        .value[] | "  \(.key | split("/")[0]) -> \(.HostIp):\(.HostPort)"
+      end
+  ' <<<"$inspect")"
+
+  if [[ -z "$ports" ]]; then
+    printf '  (none)\n'
+  else
+    printf '%s\n' "$ports"
+  fi
+
+  local connection_tpl
+  connection_tpl="$(jq -r '.[0].Config.Labels["dev.connection_template"] // empty' <<<"$inspect")"
+
+  if [[ -n "$connection_tpl" ]]; then
+    local host_port
+    host_port="$(jq -r '
+      .[0].NetworkSettings.Ports
+      | to_entries[]?
+      | select(.value != null)
+      | .value[0].HostPort
+      | select(. != null)
+      | .
+      ' <<<"$inspect" | head -n1)"
+
+    local catalog_name catalog_path catalog_json project_json merged_config context_json rendered
+    catalog_name="$(jq -r --arg k "$DEV_LABEL_CATALOG_KEY" '.[0].Config.Labels[$k] // empty' <<<"$inspect")"
+    catalog_path="$(catalog_path_for_service "$catalog_name")"
+    catalog_json="$(load_catalog_json "$catalog_path")"
+    project_json="$(load_project_override_json)"
+    merged_config="$(merge_json_objects "$catalog_json" "$project_json")"
+    context_json="$(jq -cn \
+      --argjson cfg "$merged_config" \
+      --arg name "$container" \
+      --arg image "$image" \
+      --arg host "localhost" \
+      --arg port "${host_port:-}" \
+      '$cfg + {name:$name, image:$image, host:$host, port:$port}')"
+    rendered="$(render_template_with_context "$connection_tpl" "$context_json")"
+
+    printf '\nConnection:\n  %s\n' "$rendered"
+  fi
+}
+
+start_container_if_needed() {
+  local name="$1"
+  if ! container_is_running "$name"; then
+    container_cmd start "$name" >/dev/null
+  fi
+}
+
+ensure_tmux_session_exists() {
+  local container="$1"
+  local session="$2"
+
+  container_cmd exec "$container" sh -c "
+    tmux set-option -g default-shell /bin/bash
+    tmux set-option -g default-command 'exec /bin/bash'
+    tmux set-environment -g PATH \"\$PATH\"
+    tmux has-session -t $(printf '%q' "$session") 2>/dev/null || tmux new-session -d -s $(printf '%q' "$session") 'exec /bin/bash'
+  "
+}
+
+sync_tmux_environment() {
+  local container="$1"
+  container_cmd exec "$container" sh -c '
+    tmux set-environment -g PATH "$PATH"
+  '
+}
+
+apply_tmux_layout() {
+  local container="$1"
+  local config_json="$2"
+  local reset="$3"
+
+  local session
+  session="$(jq -r '."x-dev".tmux.default_session // "main"' <<<"$config_json")"
+
+  if [[ "$reset" == "true" ]]; then
+    container_cmd exec "$container" bash -lc "tmux kill-session -t $(printf '%q' "$session") 2>/dev/null || true"
+  fi
+
+  ensure_tmux_session_exists "$container" "$session"
+
+  local windows_count
+  windows_count="$(jq -r '."x-dev".tmux.windows // [] | length' <<<"$config_json")"
+  [[ "$windows_count" -gt 0 ]] || return
+
+  local idx
+  for ((idx=0; idx<windows_count; idx++)); do
+    local window_json
+    window_json="$(jq -c --argjson i "$idx" '."x-dev".tmux.windows[$i]' <<<"$config_json")"
+
+    local window_name layout window_target
+    window_name="$(jq -r '.name // empty' <<<"$window_json")"
+    [[ -n "$window_name" ]] || window_name="window-$idx"
+    layout="$(jq -r '.layout // empty' <<<"$window_json")"
+
+    if [[ "$idx" -eq 0 ]]; then
+      window_target="$(container_cmd exec "$container" tmux list-windows -t "$session" -F '#{window_id}' | head -n1)"
+      [[ -n "$window_target" ]] || die "failed to resolve initial tmux window for session '$session'"
+      container_cmd exec "$container" tmux rename-window -t "$window_target" "$window_name"
+    else
+      window_target="$(container_cmd exec "$container" tmux new-window -t "$session" -n "$window_name" -P -F '#{window_id}')"
+      [[ -n "$window_target" ]] || die "failed to create tmux window '$window_name' for session '$session'"
+    fi
+
+    local panes_count
+    panes_count="$(jq -r '.panes // [] | length' <<<"$window_json")"
+
+    if [[ "$panes_count" -eq 0 ]]; then
+      panes_count=1
+    fi
+
+    local first_pane
+    first_pane="$(container_cmd exec "$container" tmux list-panes -t "$window_target" -F '#{pane_id}' | head -n1)"
+    [[ -n "$first_pane" ]] || die "failed to resolve first pane for ${session}:${idx}"
+
+    local -a pane_ids=("$first_pane")
+    local has_custom_splits="false"
+
+    local pane_idx
+    for ((pane_idx=1; pane_idx<panes_count; pane_idx++)); do
+      local pane_json split_mode size_percent target_ref target_pane
+      pane_json="$(jq -c --argjson p "$pane_idx" '.panes[$p] // {}' <<<"$window_json")"
+
+      split_mode="$(jq -r '.split // empty' <<<"$pane_json")"
+      size_percent="$(jq -r '.size_percent // empty' <<<"$pane_json")"
+      target_ref="$(jq -r '.target // empty' <<<"$pane_json")"
+
+      target_pane="${pane_ids[$((pane_idx-1))]}"
+      if [[ -n "$target_ref" ]]; then
+        [[ "$target_ref" =~ ^[0-9]+$ ]] || die "invalid tmux pane target index: $target_ref"
+        [[ "$target_ref" -lt "${#pane_ids[@]}" ]] || die "tmux pane target out of range: $target_ref"
+        target_pane="${pane_ids[$target_ref]}"
+        has_custom_splits="true"
+      fi
+
+      local -a split_args=()
+      case "$split_mode" in
+        "" )
+          ;;
+        h|horizontal)
+          split_args+=("-h")
+          has_custom_splits="true"
+          ;;
+        v|vertical)
+          split_args+=("-v")
+          has_custom_splits="true"
+          ;;
+        *)
+          die "invalid tmux split value '$split_mode' (expected h|horizontal|v|vertical)"
+          ;;
+      esac
+
+      if [[ -n "$size_percent" ]]; then
+        [[ "$size_percent" =~ ^[0-9]+$ ]] || die "invalid tmux size_percent: $size_percent"
+        [[ "$size_percent" -ge 1 && "$size_percent" -le 99 ]] || die "tmux size_percent must be 1..99"
+        split_args+=("-p" "$size_percent")
+        has_custom_splits="true"
+      fi
+
+      local new_pane
+      new_pane="$(container_cmd exec "$container" tmux split-window -t "$target_pane" -d "${split_args[@]}" -P -F '#{pane_id}')"
+      [[ -n "$new_pane" ]] || die "failed to create tmux pane in $window_target"
+      pane_ids+=("$new_pane")
+    done
+
+    if [[ -n "$layout" && "$has_custom_splits" == "false" ]]; then
+      container_cmd exec "$container" tmux select-layout -t "$window_target" "$layout"
+    fi
+
+    for ((pane_idx=0; pane_idx<panes_count; pane_idx++)); do
+      local pane_cmd pane_target
+      pane_cmd="$(jq -r --argjson p "$pane_idx" '.panes[$p].cmd // "bash"' <<<"$window_json")"
+      pane_target="${pane_ids[$pane_idx]}"
+      case "$pane_cmd" in
+        bash|/bin/bash|sh|/bin/sh)
+          # Pane already starts with a shell by default; avoid shell-in-shell.
+          ;;
+        *)
+          container_cmd exec "$container" tmux send-keys -t "$pane_target" "$pane_cmd" C-m
+          ;;
+      esac
+    done
+  done
+}
+
+collect_docker_run_args_from_config() {
+  local config_json="$1"
+  local -n out_ref="$2"
+
+  out_ref=()
+
+  local p
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    out_ref+=("-p" "$p")
+  done < <(jq -r '.ports // [] | .[]' <<<"$config_json")
+
+  local env_type
+  env_type="$(jq -r '.environment | type? // "null"' <<<"$config_json")"
+  if [[ "$env_type" == "object" ]]; then
+    while IFS=$'\t' read -r k v; do
+      out_ref+=("-e" "${k}=${v}")
+    done < <(jq -r '.environment | to_entries[] | [.key, (.value|tostring)] | @tsv' <<<"$config_json")
+  elif [[ "$env_type" == "array" ]]; then
+    while IFS= read -r e; do
+      out_ref+=("-e" "$e")
+    done < <(jq -r '.environment[]' <<<"$config_json")
+  fi
+
+  while IFS= read -r v; do
+    [[ -n "$v" ]] || continue
+    local mount_spec chown_path_ignored
+    parse_volume_spec "$v" mount_spec chown_path_ignored
+    out_ref+=("-v" "$mount_spec")
+  done < <(jq -r '.volumes // [] | .[]' <<<"$config_json")
+
+  local wd
+  wd="$(jq -r '.working_dir // empty' <<<"$config_json")"
+  if [[ -n "$wd" ]]; then
+    out_ref+=("-w" "$wd")
+  fi
+}
+
+collect_chown_paths_from_config() {
+  local config_json="$1"
+  local -n out_ref="$2"
+  out_ref=()
+
+  local v
+  while IFS= read -r v; do
+    [[ -n "$v" ]] || continue
+    local mount_spec chown_path
+    parse_volume_spec "$v" mount_spec chown_path
+    [[ -n "$chown_path" ]] || continue
+
+    local exists="false"
+    local current
+    for current in "${out_ref[@]}"; do
+      if [[ "$current" == "$chown_path" ]]; then
+        exists="true"
+        break
+      fi
+    done
+    [[ "$exists" == "true" ]] || out_ref+=("$chown_path")
+  done < <(jq -r '.volumes // [] | .[]' <<<"$config_json")
+}
+
+chown_paths_array_to_json() {
+  local -a paths=("$@")
+  if [[ ${#paths[@]} -eq 0 ]]; then
+    printf '[]\n'
+    return
+  fi
+  printf '%s\n' "${paths[@]}" | jq -Rsc 'split("\n")[:-1]'
+}
+
+apply_chown_paths_json() {
+  local container="$1"
+  local chown_paths_json="$2"
+
+  local json_type
+  json_type="$(jq -r 'type' <<<"$chown_paths_json" 2>/dev/null || true)"
+  [[ "$json_type" == "array" ]] || return 0
+
+  local path
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    container_cmd exec --user root "$container" bash -lc \
+      "if [[ -e $(printf '%q' "$path") ]]; then chown -R app:app $(printf '%q' "$path"); fi" >/dev/null 2>&1 || true
+  done < <(jq -r '.[] | select(type=="string" and length > 0)' <<<"$chown_paths_json")
+}
+
+validate_required_params() {
+  local config_json="$1"
+  local cli_params_json="$2"
+
+  local req_count
+  req_count="$(jq -r '."x-dev".requires // [] | length' <<<"$config_json")"
+
+  local i
+  for ((i=0; i<req_count; i++)); do
+    local req_name
+    req_name="$(jq -r --argjson i "$i" '."x-dev".requires[$i].name // empty' <<<"$config_json")"
+    [[ -n "$req_name" ]] || continue
+
+    local exists
+    exists="$(jq -r --arg name "$req_name" 'has($name)' <<<"$cli_params_json")"
+    [[ "$exists" == "true" ]] || die "missing required parameter: --$req_name"
+  done
+}
+
+compose_connection_context() {
+  local config_json="$1"
+  local cli_params_json="$2"
+
+  jq -cn \
+    --argjson cfg "$config_json" \
+    --argjson cli "$cli_params_json" \
+    '$cfg * $cli'
+}
+
+parse_run_flags() {
+  local -n alias_ref="$1"
+  local -n network_ref="$2"
+  local -n name_ref="$3"
+  local -n tmux_reset_ref="$4"
+  local -n rebuild_ref="$5"
+  local -n cli_params_json_ref="$6"
+  local -n image_ref="$7"
+  local -n exec_opts_ref="$8"
+  local -n cmd_ref="$9"
+  shift 9
+
+  alias_ref=""
+  network_ref="$DEFAULT_NETWORK"
+  name_ref=""
+  tmux_reset_ref="false"
+  rebuild_ref="false"
+  cli_params_json_ref='{}'
+  image_ref=""
+  exec_opts_ref=()
+  cmd_ref=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --alias)
+        [[ $# -ge 2 ]] || die "--alias requires a value"
+        alias_ref="$2"
+        shift 2
+        ;;
+      --network)
+        [[ $# -ge 2 ]] || die "--network requires a value"
+        network_ref="$2"
+        shift 2
+        ;;
+      --name)
+        [[ $# -ge 2 ]] || die "--name requires a value"
+        name_ref="$2"
+        shift 2
+        ;;
+      --tmux-reset)
+        tmux_reset_ref="true"
+        shift
+        ;;
+      --rebuild)
+        rebuild_ref="true"
+        shift
+        ;;
+      --image)
+        [[ $# -ge 2 ]] || die "--image requires a value"
+        image_ref="$2"
+        shift 2
+        ;;
+      --image=*)
+        image_ref="${1#*=}"
+        [[ -n "$image_ref" ]] || die "--image requires a value"
+        shift
+        ;;
+      --user)
+        [[ $# -ge 2 ]] || die "--user requires a value"
+        exec_opts_ref+=(--user "$2")
+        shift 2
+        ;;
+      --)
+        shift
+        cmd_ref=("$@")
+        break
+        ;;
+      --*=*)
+        local key="${1%%=*}"
+        key="${key#--}"
+        local val="${1#*=}"
+        cli_params_json_ref="$(jq -cn --argjson base "$cli_params_json_ref" --arg k "$key" --arg v "$val" '$base + {($k):$v}')"
+        shift
+        ;;
+      --*)
+        if [[ $# -ge 2 && "$2" != --* ]]; then
+          local key2="${1#--}"
+          local val2="$2"
+          cli_params_json_ref="$(jq -cn --argjson base "$cli_params_json_ref" --arg k "$key2" --arg v "$val2" '$base + {($k):$v}')"
+          shift 2
+        else
+          die "flag requires value: $1"
+        fi
+        ;;
+      *)
+        cmd_ref=("$@")
+        break
+        ;;
+    esac
+  done
+}
+
+build_create_command() {
+  local mode="$1"
+  local container_name="$2"
+  local final_image="$3"
+  local catalog_name="$4"
+  local final_tag="$5"
+  local aliases_csv="$6"
+  local network="$7"
+  local config_json="$8"
+  local workspace_dir="${9:-}"
+
+  local -a args=("$CONTAINER_ENGINE" create --name "$container_name")
+  args+=(--hostname "$container_name")
+
+  args+=(--label "${DEV_LABEL_MANAGED_KEY}=${DEV_LABEL_MANAGED_VAL}")
+  args+=(--label "${DEV_LABEL_NAME_KEY}=${container_name}")
+  args+=(--label "${DEV_LABEL_IMAGE_KEY}=${final_image}")
+  args+=(--label "${DEV_LABEL_CATALOG_KEY}=${catalog_name}")
+  args+=(--label "${DEV_LABEL_TAG_KEY}=${final_tag}")
+  args+=(--label "${DEV_LABEL_ALIASES_KEY}=${aliases_csv}")
+
+  local default_command_label
+  default_command_label="$(jq -c '."x-dev".default_command // empty' <<<"$config_json")"
+  if [[ -n "$default_command_label" ]]; then
+    args+=(--label "${DEV_LABEL_DEFAULT_COMMAND_KEY}=${default_command_label}")
+  fi
+
+  local connection_tpl
+  connection_tpl="$(jq -r '."x-dev".connection.url // empty' <<<"$config_json")"
+  if [[ -n "$connection_tpl" ]]; then
+    args+=(--label "dev.connection_template=${connection_tpl}")
+  fi
+
+  args+=(--network "$network")
+  args+=(--network-alias "$container_name")
+
+  local -a aliases=()
+  aliases_csv_to_array "$aliases_csv" aliases
+  local a
+  for a in "${aliases[@]}"; do
+    args+=(--network-alias "$a")
+  done
+
+  local -a extra_args=()
+  collect_docker_run_args_from_config "$config_json" extra_args
+  args+=("${extra_args[@]}")
+
+  if [[ "$mode" == "workspace" ]]; then
+    local current_uid current_gid
+    current_uid="$(id -u)"
+    current_gid="$(id -g)"
+    args+=("-e" "PUID=${current_uid}")
+    args+=("-e" "PGID=${current_gid}")
+    args+=("-v" "${workspace_dir}:${WORKSPACE_MOUNT_PATH}")
+    args+=("-w" "$WORKSPACE_MOUNT_PATH")
+  fi
+
+  args+=("$final_image")
+
+  local command_type
+  command_type="$(jq -r '.command | type? // "null"' <<<"$config_json")"
+  if [[ "$command_type" == "string" ]]; then
+    local cmd
+    cmd="$(jq -r '.command' <<<"$config_json")"
+    args+=(bash -lc "$cmd")
+  elif [[ "$command_type" == "array" ]]; then
+    local c
+    while IFS= read -r c; do
+      args+=("$c")
+    done < <(jq -r '.command[]' <<<"$config_json")
+  fi
+
+  "${args[@]}" >/dev/null
+}
+
+handle_run_target() {
+  local target="$1"
+  shift
+
+  local alias_name network custom_name tmux_reset rebuild cli_params_json explicit_image
+  local -a exec_opts
+  local -a runtime_cmd
+  parse_run_flags alias_name network custom_name tmux_reset rebuild cli_params_json explicit_image exec_opts runtime_cmd "$@"
+
+  local existing_container
+  if [[ "$rebuild" != "true" ]] && existing_container="$(maybe_resolve_container_identifier "$target")"; then
+    [[ -z "$alias_name" ]] || die "--alias is not supported when targeting an existing container"
+    [[ "$network" == "$DEFAULT_NETWORK" ]] || die "--network is not supported when targeting an existing container"
+    [[ -z "$custom_name" ]] || die "--name is not supported when targeting an existing container"
+    [[ "$tmux_reset" == "false" ]] || die "--tmux-reset is not supported when targeting an existing container"
+    [[ -z "$explicit_image" ]] || die "--image is not supported when targeting an existing container"
+    [[ "$cli_params_json" == "{}" ]] || die "--param flags are not supported when targeting an existing container"
+
+    start_container_if_needed "$existing_container"
+
+    if [[ ${#runtime_cmd[@]} -gt 0 ]]; then
+      container_cmd exec "${exec_opts[@]}" -it "$existing_container" "${runtime_cmd[@]}"
+      return
+    fi
+
+    local default_cmd_label
+    default_cmd_label="$(container_cmd inspect -f "{{ index .Config.Labels \"$DEV_LABEL_DEFAULT_COMMAND_KEY\" }}" "$existing_container" 2>/dev/null || true)"
+    if [[ -n "$default_cmd_label" ]] && exec_in_container_from_command_json "$existing_container" "$default_cmd_label"; then
+      return
+    fi
+
+    if container_uses_dev_sh_image "$existing_container"; then
+      ensure_tmux_session_exists "$existing_container" "main"
+      container_cmd exec "${exec_opts[@]}" -it "$existing_container" tmux attach -t "main"
+    else
+      container_cmd exec "${exec_opts[@]}" -it "$existing_container" bash
+    fi
+
+    return
+  fi
+
+  local mode="image"
+  if [[ -d "$target" ]]; then
+    mode="workspace"
+  fi
+
+  local workspace_path=""
+  if [[ "$mode" == "workspace" ]]; then
+    workspace_path="$(cd "$target" && pwd)"
+  fi
+
+  ensure_default_network "$network"
+
+  local catalog_path
+  catalog_path="$(resolve_catalog_for_target "$mode" "$target")"
+
+  local catalog_json='{}'
+  local catalog_name=''
+  if [[ -n "$catalog_path" ]]; then
+    catalog_json="$(load_catalog_json "$catalog_path")"
+    catalog_name="$(basename "$catalog_path" .yml)"
+    if [[ "$mode" == "image" && "$catalog_name" == "$WORKSPACE_DEFAULT_CATALOG" ]]; then
+      catalog_json="$(jq -c 'del(.image)' <<<"$catalog_json")"
+    fi
+  fi
+
+  local project_json
+  if [[ "$mode" == "workspace" ]]; then
+    project_json="$(load_project_override_json_for_dir "$workspace_path")"
+  else
+    project_json="$(load_project_override_json)"
+  fi
+
+  local merged_json
+  merged_json="$(merge_json_objects "$catalog_json" "$project_json")"
+
+  local -a chown_paths=()
+  collect_chown_paths_from_config "$merged_json" chown_paths
+  local chown_paths_json
+  chown_paths_json="$(chown_paths_array_to_json "${chown_paths[@]}")"
+
+  validate_required_params "$merged_json" "$cli_params_json"
+
+  local final_image
+  if [[ "$mode" == "workspace" ]]; then
+    local workspace_image
+    workspace_image="${explicit_image}"
+    if [[ -z "$workspace_image" ]]; then
+      workspace_image="$(jq -r '.image // empty' <<<"$merged_json")"
+    fi
+    [[ -n "$workspace_image" ]] || die "catalog/default.yml must define image"
+    final_image="$(resolve_final_image "$workspace_image" "$workspace_image")"
+  else
+    [[ -z "$explicit_image" ]] || die "--image is only supported for workspace targets (folders)"
+    final_image="$(resolve_final_image "$target" "$(jq -r '.image // empty' <<<"$merged_json")")"
+  fi
+
+  local final_name
+  if [[ -n "$custom_name" ]]; then
+    final_name="$(normalize_name "$custom_name")"
+  elif [[ "$mode" == "workspace" ]]; then
+    final_name="$(normalize_name "$(basename "$workspace_path")")"
+  else
+    final_name="$(normalize_name "$final_image")"
+  fi
+
+  [[ "$final_name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "invalid container name: $final_name"
+
+  local final_tag
+  final_tag="$(split_image "$final_image" | cut -f2)"
+
+  local created_now="false"
+
+  if container_exists "$final_name"; then
+    container_is_managed "$final_name" || die "container name conflict: '$final_name' exists and is not managed"
+    if [[ "$rebuild" == "true" ]]; then
+      container_cmd rm -f "$final_name" >/dev/null
+      created_now="true"
+    fi
+  fi
+
+  local aliases_csv=""
+  if [[ -n "$alias_name" ]]; then
+    local alias_existing
+    alias_existing="$(find_container_by_alias "$alias_name" 2>/dev/null || true)"
+    if [[ -n "$alias_existing" ]]; then
+      if [[ "$rebuild" == "true" && "$alias_existing" == "$final_name" ]]; then
+        :
+      else
+        die "alias '$alias_name' already exists on container '$alias_existing'"
+      fi
+    fi
+    aliases_csv="$alias_name"
+  else
+    :
+  fi
+
+  if ! container_exists "$final_name"; then
+    created_now="true"
+    build_create_command "$mode" "$final_name" "$final_image" "$catalog_name" "$final_tag" "$aliases_csv" "$network" "$merged_json" "$workspace_path"
+  fi
+
+  start_container_if_needed "$final_name"
+  if [[ "$created_now" == "true" ]]; then
+    apply_chown_paths_json "$final_name" "$chown_paths_json"
+  fi
+
+  local connection_tpl
+  connection_tpl="$(jq -r '."x-dev".connection.url // empty' <<<"$merged_json")"
+  if [[ -n "$connection_tpl" ]]; then
+    container_label_add_if_supported "$final_name" "dev.connection_template" "$connection_tpl"
+  fi
+
+  if [[ "$mode" == "workspace" ]]; then
+    if [[ ${#runtime_cmd[@]} -gt 0 ]]; then
+      container_cmd exec "${exec_opts[@]}" -it "$final_name" "${runtime_cmd[@]}"
+      return
+    fi
+
+    local session
+    session="$(jq -r '."x-dev".tmux.default_session // "main"' <<<"$merged_json")"
+
+    if [[ "$created_now" == "true" || "$tmux_reset" == "true" ]]; then
+      apply_tmux_layout "$final_name" "$merged_json" "$tmux_reset"
+    else
+      ensure_tmux_session_exists "$final_name" "$session"
+    fi
+
+    container_cmd exec -it "$final_name" tmux attach -t "$session"
+    return
+  fi
+
+  if [[ ${#runtime_cmd[@]} -gt 0 ]]; then
+    container_cmd exec "${exec_opts[@]}" -it "$final_name" "${runtime_cmd[@]}"
+    return
+  fi
+
+  local default_command_json
+  default_command_json="$(jq -c '."x-dev".default_command // empty' <<<"$merged_json")"
+  if [[ -n "$default_command_json" ]] && exec_in_container_from_command_json "$final_name" "$default_command_json"; then
+    return
+  fi
+
+  if image_uses_dev_sh_basename "$final_image"; then
+    ensure_tmux_session_exists "$final_name" "main"
+    container_cmd exec -it "$final_name" tmux attach -t "main"
+    return
+  fi
+
+  log "$final_name"
+}
+
+cmd_info() {
+  [[ $# -eq 1 ]] || die "usage: dev.sh info <name|alias>"
+  print_info "$1"
+}
+
+cmd_stop() {
+  [[ $# -eq 1 ]] || die "usage: dev.sh stop <name|alias>"
+  local c
+  c="$(resolve_container_identifier "$1")"
+  if container_is_running "$c"; then
+    container_cmd stop "$c" >/dev/null
+  fi
+}
+
+cmd_rm() {
+  local force="false"
+  if [[ "${1:-}" == "-f" || "${1:-}" == "--force" ]]; then
+    force="true"
+    shift
+  fi
+
+  [[ $# -eq 1 ]] || die "usage: dev.sh rm [-f|--force] <name|alias>"
+  local c
+  c="$(resolve_container_identifier "$1")"
+  if container_is_running "$c"; then
+    if [[ "$force" == "true" ]]; then
+      container_cmd rm -f "$c" >/dev/null
+      return
+    fi
+    die "container '$c' is running; use 'dev.sh rm -f $1' to force removal"
+  fi
+  container_cmd rm "$c" >/dev/null
+}
+
+cmd_commit() {
+  [[ $# -ge 1 && $# -le 2 ]] || die "usage: dev.sh commit <name|alias> [tag]"
+  local c
+  c="$(resolve_container_identifier "$1")"
+
+  local target_tag="${2:-$c}"
+  [[ -n "$target_tag" ]] || die "invalid empty tag"
+
+  local target_image="bravado/dev.sh:${target_tag}"
+  container_cmd commit "$c" "$target_image" >/dev/null
+  log "$target_image"
+}
+
+cmd_alias() {
+  [[ $# -ge 2 ]] || die "usage: dev.sh alias <add|rm> ..."
+  local action="$1"
+  shift
+
+  case "$action" in
+    add)
+      [[ $# -eq 2 ]] || die "usage: dev.sh alias add <container> <alias>"
+      local c
+      c="$(resolve_container_identifier "$1")"
+      add_alias_to_container "$c" "$2"
+      ;;
+    rm)
+      [[ $# -eq 1 ]] || die "usage: dev.sh alias rm <alias>"
+      local alias="$1"
+      local c
+      c="$(find_container_by_alias "$alias")" || die "alias '$alias' not found"
+      remove_alias_from_container "$c" "$alias"
+      ;;
+    *)
+      die "unknown alias action: $action"
+      ;;
+  esac
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  dev.sh <folder> [--name NAME] [--network NETWORK] [--alias ALIAS] [--image IMAGE] [--tmux-reset] [--rebuild] [--param value ...]
+  dev.sh <image[:tag]> [--name NAME] [--network NETWORK] [--alias ALIAS] [--rebuild] [--param value ...] [-- command...]
+
+  dev.sh ps
+  dev.sh info <name|alias>
+  dev.sh stop <name|alias>
+  dev.sh rm [-f|--force] <name|alias>
+  dev.sh commit <name|alias> [tag]
+
+  dev.sh alias add <container> <alias>
+  dev.sh alias rm <alias>
+EOF
+}
+
+main() {
+  check_dependencies
+
+  [[ $# -gt 0 ]] || { usage; exit 1; }
+
+  local cmd="$1"
+  shift
+
+  case "$cmd" in
+    ps)
+      [[ $# -eq 0 ]] || die "usage: dev.sh ps"
+      print_ps
+      ;;
+    info)
+      cmd_info "$@"
+      ;;
+    stop)
+      cmd_stop "$@"
+      ;;
+    rm)
+      cmd_rm "$@"
+      ;;
+    commit)
+      cmd_commit "$@"
+      ;;
+    alias)
+      cmd_alias "$@"
+      ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      handle_run_target "$cmd" "$@"
+      ;;
+  esac
+}
+
+main "$@"
