@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV_SH="${ROOT_DIR}/bin/dev.sh"
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
+DEVSH_PREFIX="${DEVSH_PREFIX:-devsh_}"
 
 IMAGE="${1:-bravado-dev-node-test}"
 NAME_RAW="${2:-smoke.dev}"
@@ -18,7 +19,16 @@ normalize_name() {
   printf '%s' "$raw"
 }
 
-NAME="$(normalize_name "$NAME_RAW")"
+apply_container_prefix() {
+  local raw="$1"
+  if [[ "$raw" == "$DEVSH_PREFIX"* ]]; then
+    printf '%s' "$raw"
+    return
+  fi
+  printf '%s%s' "$DEVSH_PREFIX" "$raw"
+}
+
+NAME="$(apply_container_prefix "$(normalize_name "$NAME_RAW")")"
 TAG_EXPLICIT="smoke-explicit-tag"
 TAG_DEFAULT="bravado/dev.sh:${NAME}"
 TAG_CUSTOM="bravado/dev.sh:${TAG_EXPLICIT}"

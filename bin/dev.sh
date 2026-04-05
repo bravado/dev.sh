@@ -16,6 +16,7 @@ PROJECT_OVERRIDE_FILE=".dev.sh.yml"
 WORKSPACE_DEFAULT_CATALOG="default"
 WORKSPACE_MOUNT_PATH="/workspace"
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
+DEVSH_PREFIX="${DEVSH_PREFIX:-devsh_}"
 YQ_FLAVOR=""
 
 resolve_script_path() {
@@ -114,6 +115,24 @@ normalize_name() {
   printf '%s' "$raw"
 }
 
+apply_container_prefix() {
+  local raw="$1"
+  if [[ "$raw" == "$DEVSH_PREFIX"* ]]; then
+    printf '%s' "$raw"
+    return
+  fi
+  printf '%s%s' "$DEVSH_PREFIX" "$raw"
+}
+
+strip_container_prefix() {
+  local raw="$1"
+  if [[ "$raw" == "$DEVSH_PREFIX"* ]]; then
+    printf '%s' "${raw#$DEVSH_PREFIX}"
+    return
+  fi
+  printf '%s' "$raw"
+}
+
 container_exists() {
   local name="$1"
   container_cmd ps -a --format '{{.Names}}' | grep -Fxq "$name"
@@ -192,21 +211,6 @@ split_image() {
   fi
 
   printf '%s\t%s\n' "$name" "$tag"
-}
-
-image_uses_dev_sh_basename() {
-  local image_ref="$1"
-  local image_name image_tag
-  IFS=$'\t' read -r image_name image_tag < <(split_image "$image_ref")
-  [[ "${image_name##*/}" == "dev.sh" ]]
-}
-
-container_uses_dev_sh_image() {
-  local container="$1"
-  local image_ref
-  image_ref="$(container_cmd inspect -f '{{.Config.Image}}' "$container" 2>/dev/null || true)"
-  [[ -n "$image_ref" ]] || return 1
-  image_uses_dev_sh_basename "$image_ref"
 }
 
 exec_in_container_from_command_json() {
@@ -648,9 +652,10 @@ print_ps() {
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
 
-    local image status workspace params run_flag name_with_workspace
+    local image status workspace params run_flag display_name name_with_workspace
     image="$(container_cmd inspect -f '{{.Config.Image}}' "$name")"
     status="$(container_cmd inspect -f '{{.State.Status}}' "$name")"
+    display_name="$(strip_container_prefix "$name")"
     workspace="$(
       container_cmd inspect "$name" 2>/dev/null \
         | jq -r --arg dst "$WORKSPACE_MOUNT_PATH" '.[0].Mounts[]? | select(.Destination == $dst) | .Source' \
@@ -675,9 +680,9 @@ print_ps() {
       elif [[ -n "$home_dir" && "$workspace" == "$home_dir/"* ]]; then
         workspace="~${workspace#$home_dir}"
       fi
-      name_with_workspace="${name} (${workspace})"
+      name_with_workspace="${display_name} (${workspace})"
     else
-      name_with_workspace="$name"
+      name_with_workspace="$display_name"
     fi
 
     printf '%-2s %-36s %-30s %s\n' "$run_flag" "$name_with_workspace" "$image" "${params:-}"
@@ -1359,20 +1364,7 @@ handle_run_target() {
     if [[ -n "$default_cmd_label" ]] && exec_in_container_from_command_json "$existing_container" "$default_cmd_label"; then
       return
     fi
-
-    if container_uses_dev_sh_image "$existing_container"; then
-      local existing_session
-      existing_session="$existing_container"
-      ensure_tmux_session_exists "$existing_container" "$existing_session"
-      if [[ ${#exec_opts[@]} -gt 0 ]]; then
-        container_cmd exec "${exec_opts[@]}" -it "$existing_container" tmux attach
-      else
-        attach_tmux_session "$existing_container"
-      fi
-    else
-      container_cmd exec "${exec_opts[@]}" -it "$existing_container" bash
-    fi
-
+    log "$existing_container"
     return
   fi
 
@@ -1460,16 +1452,21 @@ handle_run_target() {
 
   local final_name
   if [[ -n "$custom_name" ]]; then
-    final_name="$(normalize_name "$custom_name")"
+    final_name="$(apply_container_prefix "$(normalize_name "$custom_name")")"
   elif [[ -n "$existing_container" && "$rebuild" == "true" ]]; then
-    final_name="$existing_container"
+    final_name="$(apply_container_prefix "$existing_container")"
   elif [[ "$mode" == "workspace" ]]; then
-    final_name="$(normalize_name "$(basename "$workspace_path")")"
+    final_name="$(apply_container_prefix "$(normalize_name "$(basename "$workspace_path")")")"
   else
-    final_name="$(normalize_name "$final_image")"
+    final_name="$(apply_container_prefix "$(normalize_name "$final_image")")"
   fi
 
   [[ "$final_name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "invalid container name: $final_name"
+
+  local legacy_existing_container=""
+  if [[ "$rebuild" == "true" && -n "$existing_container" && "$existing_container" != "$final_name" ]]; then
+    legacy_existing_container="$existing_container"
+  fi
 
   local final_tag
   final_tag="$(split_image "$final_image" | cut -f2)"
@@ -1518,7 +1515,7 @@ handle_run_target() {
     local alias_existing
     alias_existing="$(find_container_by_alias "$alias_name" 2>/dev/null || true)"
     if [[ -n "$alias_existing" ]]; then
-      if [[ "$rebuild" == "true" && "$alias_existing" == "$final_name" ]]; then
+      if [[ "$rebuild" == "true" && ( "$alias_existing" == "$final_name" || "$alias_existing" == "$existing_container" ) ]]; then
         :
       else
         die "alias '$alias_name' already exists on container '$alias_existing'"
@@ -1527,6 +1524,11 @@ handle_run_target() {
     aliases_csv="$alias_name"
   elif [[ "$rebuild" == "true" && -n "$existing_container" ]]; then
     aliases_csv="$(get_container_aliases_csv "$existing_container")"
+  fi
+
+  if [[ "$rebuild" == "true" && -n "$legacy_existing_container" ]] && container_exists "$legacy_existing_container"; then
+    container_cmd rm -f "$legacy_existing_container" >/dev/null
+    created_now="true"
   fi
 
   if ! container_exists "$final_name"; then
@@ -1572,14 +1574,6 @@ handle_run_target() {
   local default_command_json
   default_command_json="$(jq -c '."x-dev".default_command // empty' <<<"$merged_json")"
   if [[ -n "$default_command_json" ]] && exec_in_container_from_command_json "$final_name" "$default_command_json"; then
-    return
-  fi
-
-  if image_uses_dev_sh_basename "$final_image"; then
-    local image_session
-    image_session="$final_name"
-    ensure_tmux_session_exists "$final_name" "$image_session"
-    attach_tmux_session "$final_name"
     return
   fi
 

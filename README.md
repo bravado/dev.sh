@@ -35,7 +35,7 @@ bin/dev.sh .
 ```
 
 This will:
-- create/reuse a managed container named after the folder
+- create/reuse a managed container named as `${DEVSH_PREFIX:-devsh_}<folder>`
 - mount the folder into `/workspace`
 - start container if needed
 - attach to tmux
@@ -229,7 +229,7 @@ dev.sh <folder>
 ```
 
 Behavior:
-- container name defaults to resolved folder basename (`dev.sh .` works)
+- container name defaults to `${DEVSH_PREFIX:-devsh_}` + resolved folder basename (`dev.sh .` works)
 - generated container names normalize `/`, `:`, and `.` to `_`
 - mounts folder at `/workspace`
 - image comes from catalog/override unless `--image` is provided
@@ -266,12 +266,11 @@ dev.sh <image[:tag]>
 ```
 
 Behavior:
-- deterministic container name from image (`/` and `:` -> `_`)
+- deterministic container name from `${DEVSH_PREFIX:-devsh_}` + image (`/` and `:` -> `_`)
 - starts detached
 - if no command is given:
   - runs `x-dev.default_command` when configured
-  - else if image basename is `dev.sh`, attaches tmux
-  - else prints container name
+  - otherwise only starts and prints container name
 
 To force recreation with current config/image:
 
@@ -291,9 +290,7 @@ Behavior:
 - starts container if needed
 - runs explicit `-- command...` when provided
 - otherwise uses stored default command label when present
-- fallback:
-  - `dev.sh` image -> attach tmux
-  - other images -> open `bash`
+- if no stored default command label, prints container name
 
 ---
 
@@ -371,6 +368,7 @@ dev.sh alias rm <alias>
   2. run `dev.sh ...` again
 - Engine autodetection prefers `docker`, fallback `podman`.
 - You can force engine with `CONTAINER_ENGINE=docker` or `CONTAINER_ENGINE=podman`.
+- Container names are prefixed with `DEVSH_PREFIX` (default: `devsh_`).
 - The main `registry.gitlab.com/bravado-hub/dev.sh:*` image is tmux-first by design.
 
 ---
