@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+
+# Minimal gio wrapper for "gio trash"
+
+set -e
+
+cmd="$1"
+shift || true
+
+if [ "$cmd" = "trash" ]; then
+    if ! command -v trash-put >/dev/null 2>&1; then
+        echo "Error: trash-put not found. Install trash-cli." >&2
+        exit 1
+    fi
+
+    # Pass all args to trash-put
+    exec trash-put "$@"
+else
+    echo "gio wrapper: unsupported command '$cmd'" >&2
+    exit 1
+fi

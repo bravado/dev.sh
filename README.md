@@ -38,7 +38,7 @@ This will:
 - create/reuse a managed container named after the folder
 - mount the folder into `/workspace`
 - start container if needed
-- attach to tmux session (default `main`)
+- attach to tmux
 
 ### 2. Override image at runtime
 
@@ -138,6 +138,33 @@ volumes:
   - dev.sh_npm:/home/app/.npm:chown
 ```
 
+### Add supplemental groups for the container user
+
+`dev.sh` supports Docker/Podman `--group-add` through `.dev.sh.yml`:
+
+```yaml
+x-dev:
+  user:
+    additional_groups:
+      - docker-sock
+      - 1234
+      - docker
+```
+
+Supported values in `additional_groups`:
+- numeric gid (for example `1234`)
+- group name (for example `docker`)
+- `docker-sock` or `docker.sock`: resolves gid from `/var/run/docker.sock` on the host
+- `sock:/path/to/socket`: resolves gid from a host socket/file path
+
+When `/var/run/docker.sock:/var/run/docker.sock` is mounted, `dev.sh` also auto-adds that socket gid by default. Disable this behavior with:
+
+```yaml
+x-dev:
+  user:
+    auto_group_from_docker_sock: false
+```
+
 Environment variables in `.dev.sh.yml` string values are expanded (for example `$HOME` or `${HOME}`).
 
 Volume entries support an extra `:chown` suffix:
@@ -154,8 +181,6 @@ x-dev:
   default_command:
     - tmux
     - attach
-    - -t
-    - main
 ```
 
 Supported formats:
@@ -167,7 +192,6 @@ Supported formats:
 ```yaml
 x-dev:
   tmux:
-    default_session: main
     windows:
       - name: workspace
         panes:
@@ -209,7 +233,7 @@ Behavior:
 - generated container names normalize `/`, `:`, and `.` to `_`
 - mounts folder at `/workspace`
 - image comes from catalog/override unless `--image` is provided
-- attaches to tmux session (`main` by default)
+- attaches to tmux
 
 When you run an explicit command (for example `dev.sh . --user root bash`), `dev.sh` ensures the container is running first:
 - if the container exists but is stopped, it is started before `exec`
@@ -233,6 +257,8 @@ Run an explicit command in workspace container (instead of tmux attach):
 dev.sh <folder> --user root bash
 ```
 
+Container creation always uses your current host user (`id -u:id -g`) for Docker `--user`, and also sets `PUID`/`PGID` with those same values.
+
 ### Image mode
 
 ```bash
@@ -244,7 +270,7 @@ Behavior:
 - starts detached
 - if no command is given:
   - runs `x-dev.default_command` when configured
-  - else if image basename is `dev.sh`, attaches `tmux main`
+  - else if image basename is `dev.sh`, attaches tmux
   - else prints container name
 
 To force recreation with current config/image:
@@ -266,7 +292,7 @@ Behavior:
 - runs explicit `-- command...` when provided
 - otherwise uses stored default command label when present
 - fallback:
-  - `dev.sh` image -> attach `tmux main`
+  - `dev.sh` image -> attach tmux
   - other images -> open `bash`
 
 ---
@@ -277,9 +303,10 @@ Behavior:
 
 ```bash
 dev.sh ps
+dev.sh ls
 ```
 
-Lists managed containers: name, image, status, aliases.
+Lists managed containers in compact form: `name (workspace) image params`, with a leading `*` marker for running containers.
 
 ### `info`
 
@@ -328,10 +355,17 @@ dev.sh alias rm <alias>
 
 - Managed container labels:
   - `dev.managed=true`
-  - `dev.name`, `dev.image`, `dev.catalog`, `dev.tag`, `dev.aliases`
+  - `dev.name`, `dev.image`, `dev.catalog`, `dev.tag`, `dev.aliases`, `dev.params`
   - `dev.default_command` (json)
 - Container hostname is set to the managed container name at creation time.
+- Container creation always passes host `PUID`/`PGID` (`id -u`/`id -g`) as env vars.
+- Container creation also supports supplemental groups via `x-dev.user.additional_groups` (mapped to `--group-add`).
+- To allow bubblewrap in-container sandboxing, managed containers are created with:
+  - `--security-opt seccomp=unconfined`
+  - `--cap-add SYS_ADMIN`
+  - Docker only: `--security-opt apparmor=unconfined`
 - Existing containers are reused; config changes require recreate for create-time settings.
+- CLI custom params (`--foo bar`) are persisted in `dev.params` and reused on `--rebuild`; newly passed params override persisted ones.
 - If you change mounts/ports/env for an existing container:
   1. `dev.sh rm -f <name>`
   2. run `dev.sh ...` again

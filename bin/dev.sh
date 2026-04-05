@@ -9,12 +9,14 @@ DEV_LABEL_CATALOG_KEY="dev.catalog"
 DEV_LABEL_TAG_KEY="dev.tag"
 DEV_LABEL_ALIASES_KEY="dev.aliases"
 DEV_LABEL_DEFAULT_COMMAND_KEY="dev.default_command"
+DEV_LABEL_PARAMS_KEY="dev.params"
 
 DEFAULT_NETWORK="dev_default"
 PROJECT_OVERRIDE_FILE=".dev.sh.yml"
 WORKSPACE_DEFAULT_CATALOG="default"
 WORKSPACE_MOUNT_PATH="/workspace"
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
+YQ_FLAVOR=""
 
 resolve_script_path() {
   local source="${BASH_SOURCE[0]}"
@@ -71,6 +73,37 @@ check_dependencies() {
   detect_container_engine
   require_cmd jq
   require_cmd yq
+  detect_yq_flavor
+}
+
+detect_yq_flavor() {
+  if printf '{}\n' | yq eval -o=json '.' - >/dev/null 2>&1; then
+    YQ_FLAVOR="mikefarah"
+    return
+  fi
+
+  if printf '{}\n' | yq -r '.' >/dev/null 2>&1; then
+    YQ_FLAVOR="python"
+    return
+  fi
+
+  die "unsupported yq variant; install mikefarah/yq v4+ or python-yq"
+}
+
+yaml_file_to_json() {
+  local path="$1"
+
+  case "$YQ_FLAVOR" in
+    mikefarah)
+      yq eval -o=json '.' "$path"
+      ;;
+    python)
+      yq -r '.' "$path"
+      ;;
+    *)
+      die "yq flavor not initialized"
+      ;;
+  esac
 }
 
 normalize_name() {
@@ -108,6 +141,21 @@ container_label_add_if_supported() {
   if container_cmd container update --help 2>/dev/null | grep -q -- '--label-add'; then
     container_cmd container update --label-add "${key}=${value}" "$container" >/dev/null
   fi
+}
+
+container_params_label_json() {
+  local container="$1"
+  local raw
+  raw="$(container_cmd inspect "$container" 2>/dev/null | jq -r --arg k "$DEV_LABEL_PARAMS_KEY" '.[0].Config.Labels[$k] // empty' || true)"
+  if [[ -z "$raw" ]]; then
+    printf '{}\n'
+    return 0
+  fi
+
+  jq -cn --arg raw "$raw" '
+    ($raw | (try fromjson catch {}))
+    | if type == "object" then . else {} end
+  '
 }
 
 parse_volume_spec() {
@@ -198,7 +246,7 @@ catalog_path_for_service() {
 load_catalog_json() {
   local path="$1"
   if [[ -f "$path" ]]; then
-    yq eval -o=json '.' "$path"
+    yaml_file_to_json "$path"
   else
     printf '{}\n'
   fi
@@ -278,7 +326,7 @@ load_project_override_json_for_dir() {
   local i
   for ((i=${#override_files[@]}-1; i>=0; i--)); do
     local json_part expanded_json_part
-    json_part="$(yq eval -o=json '.' "${override_files[$i]}")"
+    json_part="$(yaml_file_to_json "${override_files[$i]}")"
     expanded_json_part="$(expand_env_in_json_strings "$json_part")"
     merged="$(merge_json_objects "$merged" "$expanded_json_part")"
   done
@@ -365,8 +413,8 @@ get_container_aliases_csv() {
   local container="$1"
   container_cmd inspect "$container" 2>/dev/null | jq -r '
     .[0] as $c
-    | ($c.Name | ltrimstr("/")) as $name
-    | [ $c.NetworkSettings.Networks[]?.Aliases[]? | select(. != $name) ]
+    | ($c.Name | if type == "string" then ltrimstr("/") else "" end) as $name
+    | [ $c.NetworkSettings.Networks[]?.Aliases[]? | strings | select(. != $name) ]
     | unique
     | join(",")
   ' || true
@@ -455,6 +503,33 @@ maybe_resolve_container_identifier() {
   fi
 
   return 1
+}
+
+find_container_by_workspace_path() {
+  local workspace_path="$1"
+  local name
+  local matched=""
+
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+
+    local source
+    source="$(
+      container_cmd inspect "$name" 2>/dev/null \
+        | jq -r --arg dst "$WORKSPACE_MOUNT_PATH" '.[0].Mounts[]? | select(.Destination == $dst) | .Source' \
+        | head -n1
+    )"
+
+    if [[ "$source" == "$workspace_path" ]]; then
+      if [[ -n "$matched" ]]; then
+        die "multiple managed containers map to workspace '$workspace_path': '$matched', '$name' (use --name to disambiguate)"
+      fi
+      matched="$name"
+    fi
+  done < <(container_cmd ps -a --filter "label=${DEV_LABEL_MANAGED_KEY}=${DEV_LABEL_MANAGED_VAL}" --format '{{.Names}}')
+
+  [[ -n "$matched" ]] || return 1
+  printf '%s\n' "$matched"
 }
 
 assert_alias_unique() {
@@ -565,18 +640,47 @@ remove_alias_from_container() {
 }
 
 print_ps() {
-  printf '%-22s %-30s %-10s %s\n' "NAME" "IMAGE" "STATUS" "ALIASES"
+  printf '%-2s %-36s %-30s %s\n' "R" "NAME (WORKSPACE)" "IMAGE" "PARAMS"
+  local home_dir
+  home_dir="${HOME%/}"
 
   local name
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
 
-    local image status aliases
+    local image status workspace params run_flag name_with_workspace
     image="$(container_cmd inspect -f '{{.Config.Image}}' "$name")"
     status="$(container_cmd inspect -f '{{.State.Status}}' "$name")"
-    aliases="$(get_container_aliases_csv "$name")"
+    workspace="$(
+      container_cmd inspect "$name" 2>/dev/null \
+        | jq -r --arg dst "$WORKSPACE_MOUNT_PATH" '.[0].Mounts[]? | select(.Destination == $dst) | .Source' \
+        | head -n1
+    )"
+    params="$(
+      container_cmd inspect "$name" 2>/dev/null \
+        | jq -r --arg k "$DEV_LABEL_PARAMS_KEY" '
+            .[0].Config.Labels[$k] // ""
+            | if . == "" then "" else ((try fromjson catch {}) | if type=="object" and (length>0) then tojson else "" end) end
+          '
+    )"
+    if [[ "$status" == "running" ]]; then
+      run_flag="*"
+    else
+      run_flag=" "
+    fi
 
-    printf '%-22s %-30s %-10s %s\n' "$name" "$image" "$status" "$aliases"
+    if [[ -n "$workspace" ]]; then
+      if [[ -n "$home_dir" && "$workspace" == "$home_dir" ]]; then
+        workspace="~"
+      elif [[ -n "$home_dir" && "$workspace" == "$home_dir/"* ]]; then
+        workspace="~${workspace#$home_dir}"
+      fi
+      name_with_workspace="${name} (${workspace})"
+    else
+      name_with_workspace="$name"
+    fi
+
+    printf '%-2s %-36s %-30s %s\n' "$run_flag" "$name_with_workspace" "$image" "${params:-}"
   done < <(container_cmd ps -a --filter "label=${DEV_LABEL_MANAGED_KEY}=${DEV_LABEL_MANAGED_VAL}" --format '{{.Names}}' | sort)
 }
 
@@ -693,13 +797,33 @@ sync_tmux_environment() {
   '
 }
 
+attach_tmux_session() {
+  local container="$1"
+  local tries=30
+  local i
+
+  for ((i=1; i<=tries; i++)); do
+    # Attach to the only tmux session in the container.
+    if container_cmd exec -it "$container" tmux attach; then
+      return 0
+    fi
+    # Ensure a session exists even during first-boot races.
+    if ! container_cmd exec "$container" tmux ls >/dev/null 2>&1; then
+      container_cmd exec "$container" tmux new-session -d 'exec /bin/bash' >/dev/null 2>&1 || true
+    fi
+    sleep 0.2
+  done
+
+  die "failed to attach tmux session in container '$container'"
+}
+
 apply_tmux_layout() {
   local container="$1"
   local config_json="$2"
   local reset="$3"
 
   local session
-  session="$(jq -r '."x-dev".tmux.default_session // "main"' <<<"$config_json")"
+  session="$container"
 
   if [[ "$reset" == "true" ]]; then
     container_cmd exec "$container" bash -lc "tmux kill-session -t $(printf '%q' "$session") 2>/dev/null || true"
@@ -846,6 +970,99 @@ collect_docker_run_args_from_config() {
   wd="$(jq -r '.working_dir // empty' <<<"$config_json")"
   if [[ -n "$wd" ]]; then
     out_ref+=("-w" "$wd")
+  fi
+}
+
+resolve_gid_for_host_path() {
+  local path="$1"
+  if [[ ! -e "$path" ]]; then
+    return 1
+  fi
+  stat -c '%g' "$path" 2>/dev/null
+}
+
+collect_group_add_args_from_config() {
+  local config_json="$1"
+  local -n out_ref="$2"
+  out_ref=()
+
+  local -A seen=()
+
+  add_group_spec_once() {
+    local spec="$1"
+    [[ -n "$spec" ]] || return 0
+    if [[ -z "${seen[$spec]+x}" ]]; then
+      seen["$spec"]=1
+      out_ref+=("$spec")
+    fi
+  }
+
+  local g
+  while IFS= read -r g; do
+    [[ -n "$g" ]] || continue
+
+    case "$g" in
+      docker-sock|docker.sock)
+        local docker_sock_gid
+        if docker_sock_gid="$(resolve_gid_for_host_path "/var/run/docker.sock")"; then
+          add_group_spec_once "$docker_sock_gid"
+        else
+          warn "x-dev.user.additional_groups includes '$g' but /var/run/docker.sock is not available on host"
+        fi
+        ;;
+      sock:*)
+        local sock_path sock_gid
+        sock_path="${g#sock:}"
+        if [[ -z "$sock_path" ]]; then
+          warn "ignoring invalid additional group value: $g"
+          continue
+        fi
+        if sock_gid="$(resolve_gid_for_host_path "$sock_path")"; then
+          add_group_spec_once "$sock_gid"
+        else
+          warn "x-dev.user.additional_groups path not found: $sock_path"
+        fi
+        ;;
+      *)
+        add_group_spec_once "$g"
+        ;;
+    esac
+  done < <(
+    jq -r '
+      ."x-dev".user.additional_groups // []
+      | if type == "array" then . else [.] end
+      | .[]
+      | tostring
+    ' <<<"$config_json"
+  )
+
+  local auto_from_docker_sock
+  auto_from_docker_sock="$(jq -r '."x-dev".user.auto_group_from_docker_sock // true' <<<"$config_json")"
+
+  if [[ "$auto_from_docker_sock" == "true" ]]; then
+    local mount_spec
+    while IFS= read -r mount_spec; do
+      [[ -n "$mount_spec" ]] || continue
+
+      local src dst rest
+      IFS=':' read -r src dst rest <<<"$mount_spec"
+      [[ "$dst" == "/var/run/docker.sock" ]] || continue
+
+      local docker_sock_gid
+      if docker_sock_gid="$(resolve_gid_for_host_path "$src")"; then
+        add_group_spec_once "$docker_sock_gid"
+      elif docker_sock_gid="$(resolve_gid_for_host_path "/var/run/docker.sock")"; then
+        add_group_spec_once "$docker_sock_gid"
+      else
+        warn "docker.sock is mounted but its group id could not be resolved for --group-add"
+      fi
+    done < <(
+      jq -r '.volumes // [] | .[]' <<<"$config_json" | while IFS= read -r v; do
+        local mount_spec chown_path_ignored
+        parse_volume_spec "$v" mount_spec chown_path_ignored
+        printf '%s\n' "$mount_spec"
+      done
+    )
   fi
 }
 
@@ -1028,10 +1245,19 @@ build_create_command() {
   local aliases_csv="$6"
   local network="$7"
   local config_json="$8"
-  local workspace_dir="${9:-}"
+  local cli_params_json="${9:-"{}"}"
+  local workspace_dir="${10:-}"
+  local current_uid current_gid
+  current_uid="$(id -u)"
+  current_gid="$(id -g)"
 
   local -a args=("$CONTAINER_ENGINE" create --name "$container_name")
   args+=(--hostname "$container_name")
+  args+=(--security-opt "seccomp=unconfined")
+  args+=(--cap-add "SYS_ADMIN")
+  if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
+    args+=(--security-opt "apparmor=unconfined")
+  fi
 
   args+=(--label "${DEV_LABEL_MANAGED_KEY}=${DEV_LABEL_MANAGED_VAL}")
   args+=(--label "${DEV_LABEL_NAME_KEY}=${container_name}")
@@ -1039,6 +1265,7 @@ build_create_command() {
   args+=(--label "${DEV_LABEL_CATALOG_KEY}=${catalog_name}")
   args+=(--label "${DEV_LABEL_TAG_KEY}=${final_tag}")
   args+=(--label "${DEV_LABEL_ALIASES_KEY}=${aliases_csv}")
+  args+=(--label "${DEV_LABEL_PARAMS_KEY}=$(jq -c '.' <<<"$cli_params_json")")
 
   local default_command_label
   default_command_label="$(jq -c '."x-dev".default_command // empty' <<<"$config_json")"
@@ -1066,12 +1293,18 @@ build_create_command() {
   collect_docker_run_args_from_config "$config_json" extra_args
   args+=("${extra_args[@]}")
 
+  local -a group_add_specs=()
+  collect_group_add_args_from_config "$config_json" group_add_specs
+  local group_spec
+  for group_spec in "${group_add_specs[@]}"; do
+    args+=(--group-add "$group_spec")
+  done
+
+  args+=(--user "${current_uid}:${current_gid}")
+  args+=("-e" "PUID=${current_uid}")
+  args+=("-e" "PGID=${current_gid}")
+
   if [[ "$mode" == "workspace" ]]; then
-    local current_uid current_gid
-    current_uid="$(id -u)"
-    current_gid="$(id -g)"
-    args+=("-e" "PUID=${current_uid}")
-    args+=("-e" "PGID=${current_gid}")
     args+=("-v" "${workspace_dir}:${WORKSPACE_MOUNT_PATH}")
     args+=("-w" "$WORKSPACE_MOUNT_PATH")
   fi
@@ -1104,7 +1337,9 @@ handle_run_target() {
   parse_run_flags alias_name network custom_name tmux_reset rebuild cli_params_json explicit_image exec_opts runtime_cmd "$@"
 
   local existing_container
-  if [[ "$rebuild" != "true" ]] && existing_container="$(maybe_resolve_container_identifier "$target")"; then
+  existing_container="$(maybe_resolve_container_identifier "$target" 2>/dev/null || true)"
+
+  if [[ "$rebuild" != "true" && -n "$existing_container" ]]; then
     [[ -z "$alias_name" ]] || die "--alias is not supported when targeting an existing container"
     [[ "$network" == "$DEFAULT_NETWORK" ]] || die "--network is not supported when targeting an existing container"
     [[ -z "$custom_name" ]] || die "--name is not supported when targeting an existing container"
@@ -1126,8 +1361,14 @@ handle_run_target() {
     fi
 
     if container_uses_dev_sh_image "$existing_container"; then
-      ensure_tmux_session_exists "$existing_container" "main"
-      container_cmd exec "${exec_opts[@]}" -it "$existing_container" tmux attach -t "main"
+      local existing_session
+      existing_session="$existing_container"
+      ensure_tmux_session_exists "$existing_container" "$existing_session"
+      if [[ ${#exec_opts[@]} -gt 0 ]]; then
+        container_cmd exec "${exec_opts[@]}" -it "$existing_container" tmux attach
+      else
+        attach_tmux_session "$existing_container"
+      fi
     else
       container_cmd exec "${exec_opts[@]}" -it "$existing_container" bash
     fi
@@ -1136,16 +1377,32 @@ handle_run_target() {
   fi
 
   local mode="image"
+  local existing_workspace_path=""
   if [[ -d "$target" ]]; then
     mode="workspace"
+  elif [[ -n "$existing_container" && "$rebuild" == "true" ]]; then
+    existing_workspace_path="$(
+      container_cmd inspect "$existing_container" 2>/dev/null \
+        | jq -r --arg dst "$WORKSPACE_MOUNT_PATH" '.[0].Mounts[]? | select(.Destination == $dst) | .Source' \
+        | head -n1
+    )"
+    if [[ -n "$existing_workspace_path" && -d "$existing_workspace_path" ]]; then
+      mode="workspace"
+    fi
   fi
 
   local workspace_path=""
   if [[ "$mode" == "workspace" ]]; then
-    workspace_path="$(cd "$target" && pwd)"
-  fi
+    if [[ -n "$existing_workspace_path" ]]; then
+      workspace_path="$(cd "$existing_workspace_path" && pwd)"
+    else
+      workspace_path="$(cd "$target" && pwd)"
+    fi
 
-  ensure_default_network "$network"
+    if [[ -z "$existing_container" && "$rebuild" == "true" && -z "$custom_name" ]]; then
+      existing_container="$(find_container_by_workspace_path "$workspace_path" 2>/dev/null || true)"
+    fi
+  fi
 
   local catalog_path
   catalog_path="$(resolve_catalog_for_target "$mode" "$target")"
@@ -1175,25 +1432,37 @@ handle_run_target() {
   local chown_paths_json
   chown_paths_json="$(chown_paths_array_to_json "${chown_paths[@]}")"
 
-  validate_required_params "$merged_json" "$cli_params_json"
-
   local final_image
+  local existing_image=""
+  if [[ -n "$existing_container" ]]; then
+    existing_image="$(container_cmd inspect -f '{{.Config.Image}}' "$existing_container" 2>/dev/null || true)"
+  fi
+
   if [[ "$mode" == "workspace" ]]; then
     local workspace_image
     workspace_image="${explicit_image}"
     if [[ -z "$workspace_image" ]]; then
       workspace_image="$(jq -r '.image // empty' <<<"$merged_json")"
     fi
+    if [[ -z "$workspace_image" && -n "$existing_image" && "$rebuild" == "true" ]]; then
+      workspace_image="$existing_image"
+    fi
     [[ -n "$workspace_image" ]] || die "catalog/default.yml must define image"
     final_image="$(resolve_final_image "$workspace_image" "$workspace_image")"
   else
     [[ -z "$explicit_image" ]] || die "--image is only supported for workspace targets (folders)"
-    final_image="$(resolve_final_image "$target" "$(jq -r '.image // empty' <<<"$merged_json")")"
+    if [[ -n "$existing_image" && "$rebuild" == "true" ]]; then
+      final_image="$existing_image"
+    else
+      final_image="$(resolve_final_image "$target" "$(jq -r '.image // empty' <<<"$merged_json")")"
+    fi
   fi
 
   local final_name
   if [[ -n "$custom_name" ]]; then
     final_name="$(normalize_name "$custom_name")"
+  elif [[ -n "$existing_container" && "$rebuild" == "true" ]]; then
+    final_name="$existing_container"
   elif [[ "$mode" == "workspace" ]]; then
     final_name="$(normalize_name "$(basename "$workspace_path")")"
   else
@@ -1204,6 +1473,35 @@ handle_run_target() {
 
   local final_tag
   final_tag="$(split_image "$final_image" | cut -f2)"
+
+  if [[ "$rebuild" == "true" ]]; then
+    local params_source_container=""
+    if [[ -n "$existing_container" ]]; then
+      params_source_container="$existing_container"
+    elif container_exists "$final_name" && container_is_managed "$final_name"; then
+      params_source_container="$final_name"
+    fi
+
+    if [[ -n "$params_source_container" ]]; then
+      local persisted_cli_params_json
+      persisted_cli_params_json="$(container_params_label_json "$params_source_container")"
+      cli_params_json="$(merge_json_objects "$persisted_cli_params_json" "$cli_params_json")"
+    fi
+  fi
+
+  if [[ "$rebuild" == "true" && -n "$existing_container" ]]; then
+    if [[ "$network" == "$DEFAULT_NETWORK" ]]; then
+      local existing_network
+      existing_network="$(get_container_networks "$existing_container" | head -n1 || true)"
+      if [[ -n "$existing_network" ]]; then
+        network="$existing_network"
+      fi
+    fi
+  fi
+
+  ensure_default_network "$network"
+
+  validate_required_params "$merged_json" "$cli_params_json"
 
   local created_now="false"
 
@@ -1227,13 +1525,13 @@ handle_run_target() {
       fi
     fi
     aliases_csv="$alias_name"
-  else
-    :
+  elif [[ "$rebuild" == "true" && -n "$existing_container" ]]; then
+    aliases_csv="$(get_container_aliases_csv "$existing_container")"
   fi
 
   if ! container_exists "$final_name"; then
     created_now="true"
-    build_create_command "$mode" "$final_name" "$final_image" "$catalog_name" "$final_tag" "$aliases_csv" "$network" "$merged_json" "$workspace_path"
+    build_create_command "$mode" "$final_name" "$final_image" "$catalog_name" "$final_tag" "$aliases_csv" "$network" "$merged_json" "$cli_params_json" "$workspace_path"
   fi
 
   start_container_if_needed "$final_name"
@@ -1254,7 +1552,7 @@ handle_run_target() {
     fi
 
     local session
-    session="$(jq -r '."x-dev".tmux.default_session // "main"' <<<"$merged_json")"
+    session="$final_name"
 
     if [[ "$created_now" == "true" || "$tmux_reset" == "true" ]]; then
       apply_tmux_layout "$final_name" "$merged_json" "$tmux_reset"
@@ -1262,7 +1560,7 @@ handle_run_target() {
       ensure_tmux_session_exists "$final_name" "$session"
     fi
 
-    container_cmd exec -it "$final_name" tmux attach -t "$session"
+    attach_tmux_session "$final_name"
     return
   fi
 
@@ -1278,8 +1576,10 @@ handle_run_target() {
   fi
 
   if image_uses_dev_sh_basename "$final_image"; then
-    ensure_tmux_session_exists "$final_name" "main"
-    container_cmd exec -it "$final_name" tmux attach -t "main"
+    local image_session
+    image_session="$final_name"
+    ensure_tmux_session_exists "$final_name" "$image_session"
+    attach_tmux_session "$final_name"
     return
   fi
 
@@ -1365,6 +1665,7 @@ Usage:
   dev.sh <image[:tag]> [--name NAME] [--network NETWORK] [--alias ALIAS] [--rebuild] [--param value ...] [-- command...]
 
   dev.sh ps
+  dev.sh ls
   dev.sh info <name|alias>
   dev.sh stop <name|alias>
   dev.sh rm [-f|--force] <name|alias>
@@ -1384,8 +1685,8 @@ main() {
   shift
 
   case "$cmd" in
-    ps)
-      [[ $# -eq 0 ]] || die "usage: dev.sh ps"
+    ps|ls)
+      [[ $# -eq 0 ]] || die "usage: dev.sh ps|ls"
       print_ps
       ;;
     info)

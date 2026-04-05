@@ -1,0 +1,25 @@
+volumes:
+  - dev.sh_npm:/home/app/.npm:chown
+  - ${HOME}/.codex:/home/app/.codex
+  - ${HOME}/.config/nvim:/home/app/.config/nvim
+  - ${HOME}/.local/share/nvim:/home/app/.local/share/nvim
+  - ${HOME}/.tmux.conf:/home/app/.tmux.conf:ro
+  - ${HOME}/.docker:/home/app/.docker
+  - /var/run/docker.sock:/var/run/docker.sock
+
+x-dev:
+  user:
+    additional_groups:
+      - docker-sock
+  tmux:
+    windows:
+      - name: workspace
+        panes:
+          - cmd: codex
+          - split: h
+            size_percent: 90 
+            cmd: nvim
+          - split: v
+            size_percent: 30
+            target: 1
+            cmd: bash

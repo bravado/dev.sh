@@ -6,7 +6,3 @@ x-dev:
   default_command:
     - tmux
     - attach
-    - -t
-    - main
-  tmux:
-    default_session: main
