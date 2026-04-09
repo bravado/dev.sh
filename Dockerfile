@@ -25,6 +25,9 @@ RUN apt-get update && \
       git \
       gnupg \
       htop \
+      inetutils-telnet \
+      iproute2 \
+      iputils-ping \
       jq \
       less \
       neovim \
@@ -79,4 +82,3 @@ RUN chown -R app:app /home/app
 USER app
 
 RUN mkdir -p /home/app/.local/share /home/app/.config
-
