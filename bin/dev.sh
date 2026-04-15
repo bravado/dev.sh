@@ -1743,6 +1743,32 @@ cmd_rm() {
   container_cmd rm "$c" >/dev/null
 }
 
+cmd_cd() {
+  [[ $# -eq 1 ]] || die "usage: dev.sh cd <name>"
+
+  local requested_name="$1"
+  local c
+  c="$(maybe_resolve_container_identifier "$requested_name" 2>/dev/null || true)"
+  [[ -n "$c" ]] || die "$requested_name workspace is not up"
+
+  if ! container_is_running "$c"; then
+    die "$requested_name workspace is not up"
+  fi
+
+  local workspace_path
+  workspace_path="$(
+    container_cmd inspect "$c" 2>/dev/null \
+      | jq -r --arg dst "$WORKSPACE_MOUNT_PATH" '.[0].Mounts[]? | select(.Destination == $dst) | .Source' \
+      | head -n1
+  )"
+
+  if [[ -z "$workspace_path" || ! -d "$workspace_path" ]]; then
+    die "$requested_name workspace is not up"
+  fi
+
+  printf '%s\n' "$workspace_path"
+}
+
 cmd_commit() {
   [[ $# -ge 1 && $# -le 2 ]] || die "usage: dev.sh commit <name|alias> [tag]"
   local c
@@ -1790,6 +1816,7 @@ Usage:
   dev.sh ps
   dev.sh ls
   dev.sh info <name|alias>
+  dev.sh cd <name>
   dev.sh stop <name|alias>
   dev.sh rm [-f|--force] <name|alias|folder>
   dev.sh commit <name|alias> [tag]
@@ -1802,7 +1829,7 @@ EOF
 is_management_subcommand() {
   local token="${1:-}"
   case "$token" in
-    ps|ls|info|stop|rm|commit|alias|-h|--help|help)
+    ps|ls|info|cd|stop|rm|commit|alias|-h|--help|help)
       return 0
       ;;
     *)
@@ -1838,6 +1865,9 @@ main() {
       ;;
     info)
       cmd_info "$@"
+      ;;
+    cd)
+      cmd_cd "$@"
       ;;
     stop)
       cmd_stop "$@"
