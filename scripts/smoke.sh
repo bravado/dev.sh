@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV_SH="${ROOT_DIR}/bin/dev.sh"
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
-DEVSH_PREFIX="${DEVSH_PREFIX:-devsh_}"
 
 IMAGE="${1:-bravado-dev-node-test}"
 NAME_RAW="${2:-smoke.dev}"
@@ -19,22 +18,18 @@ normalize_name() {
   printf '%s' "$raw"
 }
 
-apply_container_prefix() {
-  local raw="$1"
-  if [[ "$raw" == "$DEVSH_PREFIX"* ]]; then
-    printf '%s' "$raw"
-    return
-  fi
-  printf '%s%s' "$DEVSH_PREFIX" "$raw"
-}
-
-NAME="$(apply_container_prefix "$(normalize_name "$NAME_RAW")")"
+NAME="$(normalize_name "$NAME_RAW")"
 TAG_EXPLICIT="smoke-explicit-tag"
 TAG_DEFAULT="bravado/dev.sh:${NAME}"
 TAG_CUSTOM="bravado/dev.sh:${TAG_EXPLICIT}"
+NAME_CMD_RAW="${NAME_RAW}-cmd"
+NAME_CMD="$(normalize_name "${NAME_CMD_RAW}")"
 TMP_DIR="$(mktemp -d)"
 GOOD_CFG_DIR="${TMP_DIR}/cfg.good"
 BAD_CFG_DIR="${TMP_DIR}/cfg.bad"
+CMD_COLLISION_DIR="${GOOD_CFG_DIR}/info"
+WORKSPACE_PREFIX="smokepfx_"
+WORKSPACE_NAME=""
 
 if [[ -z "${CONTAINER_ENGINE}" ]]; then
   if command -v docker >/dev/null 2>&1; then
@@ -49,6 +44,8 @@ fi
 
 cleanup() {
   "${CONTAINER_ENGINE}" rm -f "${NAME}" >/dev/null 2>&1 || true
+  "${CONTAINER_ENGINE}" rm -f "${NAME_CMD}" >/dev/null 2>&1 || true
+  [[ -n "${WORKSPACE_NAME}" ]] && "${CONTAINER_ENGINE}" rm -f "${WORKSPACE_NAME}" >/dev/null 2>&1 || true
   "${CONTAINER_ENGINE}" volume rm -f "${VOLUME_NAME}" >/dev/null 2>&1 || true
   "${CONTAINER_ENGINE}" image rm -f "${TAG_DEFAULT}" >/dev/null 2>&1 || true
   "${CONTAINER_ENGINE}" image rm -f "${TAG_CUSTOM}" >/dev/null 2>&1 || true
@@ -58,7 +55,8 @@ cleanup() {
 cleanup
 trap cleanup EXIT
 
-mkdir -p "${GOOD_CFG_DIR}" "${BAD_CFG_DIR}"
+mkdir -p "${GOOD_CFG_DIR}" "${BAD_CFG_DIR}" "${CMD_COLLISION_DIR}"
+WORKSPACE_NAME="${WORKSPACE_PREFIX}$(normalize_name "$(basename "${GOOD_CFG_DIR}")")"
 
 cat > "${GOOD_CFG_DIR}/.dev.sh.yml" <<EOF
 volumes:
@@ -100,6 +98,34 @@ if [[ "${rc}" -eq 0 ]]; then
   exit 1
 fi
 
+echo "[smoke] workspace target applies DEVSH_PREFIX"
+set +e
+(
+  cd "${GOOD_CFG_DIR}"
+  DEVSH_PREFIX="${WORKSPACE_PREFIX}" "${DEV_SH}" .
+) >/tmp/smoke_workspace_prefix.log 2>&1
+workspace_rc=$?
+set -e
+if ! "${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fxq "${WORKSPACE_NAME}"; then
+  echo "[smoke] ERROR: expected workspace container ${WORKSPACE_NAME} to exist" >&2
+  cat /tmp/smoke_workspace_prefix.log >&2 || true
+  exit 1
+fi
+# workspace mode may fail in non-interactive runs after create/start while trying to attach tmux.
+if [[ "${workspace_rc}" -ne 0 ]] && ! grep -Eq 'input device is not a TTY|failed to attach tmux session' /tmp/smoke_workspace_prefix.log; then
+  echo "[smoke] ERROR: unexpected failure while testing workspace DEVSH_PREFIX" >&2
+  cat /tmp/smoke_workspace_prefix.log >&2 || true
+  exit 1
+fi
+(
+  cd "${GOOD_CFG_DIR}"
+  DEVSH_PREFIX="${WORKSPACE_PREFIX}" "${DEV_SH}" rm -f .
+)
+if "${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fxq "${WORKSPACE_NAME}"; then
+  echo "[smoke] ERROR: expected workspace container ${WORKSPACE_NAME} to be removed by 'dev.sh rm -f .'" >&2
+  exit 1
+fi
+
 echo "[smoke] alias add"
 "${DEV_SH}" alias add "${NAME}" "${ALIAS}"
 
@@ -120,6 +146,13 @@ if [[ "${id_before}" == "${id_after}" ]]; then
   echo "[smoke] ERROR: --rebuild did not recreate container" >&2
   exit 1
 fi
+
+echo "[smoke] directory named like subcommand works with --rebuild"
+(
+  cd "${GOOD_CFG_DIR}"
+  "${DEV_SH}" info --name "${NAME_CMD_RAW}" --image "${IMAGE}" --rebuild
+)
+test "$("${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fx "${NAME_CMD}")" = "${NAME_CMD}"
 
 echo "[smoke] commit with default tag"
 commit_default_out="$("${DEV_SH}" commit "${NAME}")"

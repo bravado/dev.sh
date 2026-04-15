@@ -10,6 +10,7 @@ DEV_LABEL_TAG_KEY="dev.tag"
 DEV_LABEL_ALIASES_KEY="dev.aliases"
 DEV_LABEL_DEFAULT_COMMAND_KEY="dev.default_command"
 DEV_LABEL_PARAMS_KEY="dev.params"
+DEV_LABEL_EXPOSED_ENV_KEY="dev.exposed_environment"
 
 DEFAULT_NETWORK="dev_default"
 PROJECT_OVERRIDE_FILE=".dev.sh.yml"
@@ -115,22 +116,27 @@ normalize_name() {
   printf '%s' "$raw"
 }
 
+strip_container_prefix() {
+  local raw="$1"
+  if [[ -n "$DEVSH_PREFIX" && "$raw" == "$DEVSH_PREFIX"* ]]; then
+    printf '%s' "${raw#$DEVSH_PREFIX}"
+    return
+  fi
+  printf '%s' "$raw"
+}
+
 apply_container_prefix() {
   local raw="$1"
-  if [[ "$raw" == "$DEVSH_PREFIX"* ]]; then
+  if [[ -n "$DEVSH_PREFIX" && "$raw" == "$DEVSH_PREFIX"* ]]; then
     printf '%s' "$raw"
     return
   fi
   printf '%s%s' "$DEVSH_PREFIX" "$raw"
 }
 
-strip_container_prefix() {
+default_container_alias() {
   local raw="$1"
-  if [[ "$raw" == "$DEVSH_PREFIX"* ]]; then
-    printf '%s' "${raw#$DEVSH_PREFIX}"
-    return
-  fi
-  printf '%s' "$raw"
+  strip_container_prefix "$raw"
 }
 
 container_exists() {
@@ -554,6 +560,8 @@ reconnect_container_network_with_aliases() {
   local container="$1"
   local network="$2"
   local aliases_csv="$3"
+  local container_alias
+  container_alias="$(default_container_alias "$container")"
 
   local -a aliases=()
   aliases_csv_to_array "$aliases_csv" aliases
@@ -562,10 +570,15 @@ reconnect_container_network_with_aliases() {
 
   local -a args=("$CONTAINER_ENGINE" network connect)
   args+=(--alias "$container")
+  if [[ "$container_alias" != "$container" ]]; then
+    args+=(--alias "$container_alias")
+  fi
 
   local a
   for a in "${aliases[@]}"; do
     [[ -n "$a" ]] || continue
+    [[ "$a" != "$container" ]] || continue
+    [[ "$a" != "$container_alias" ]] || continue
     args+=(--alias "$a")
   done
 
@@ -804,16 +817,26 @@ sync_tmux_environment() {
 
 attach_tmux_session() {
   local container="$1"
+  local session="${2:-}"
   local tries=30
   local i
 
   for ((i=1; i<=tries; i++)); do
-    # Attach to the only tmux session in the container.
-    if container_cmd exec -it "$container" tmux attach; then
+    # Reuse the target session by detaching any existing client first.
+    if [[ -n "$session" ]]; then
+      if container_cmd exec -it "$container" tmux attach-session -d -t "$session"; then
+        return 0
+      fi
+    elif container_cmd exec -it "$container" tmux attach-session -d; then
       return 0
     fi
-    # Ensure a session exists even during first-boot races.
-    if ! container_cmd exec "$container" tmux ls >/dev/null 2>&1; then
+
+    # Ensure a usable session exists even during first-boot races.
+    if [[ -n "$session" ]]; then
+      container_cmd exec "$container" sh -c \
+        "tmux has-session -t $(printf '%q' "$session") 2>/dev/null || tmux new-session -d -s $(printf '%q' "$session") 'exec /bin/bash'" \
+        >/dev/null 2>&1 || true
+    elif ! container_cmd exec "$container" tmux ls >/dev/null 2>&1; then
       container_cmd exec "$container" tmux new-session -d 'exec /bin/bash' >/dev/null 2>&1 || true
     fi
     sleep 0.2
@@ -828,7 +851,7 @@ apply_tmux_layout() {
   local reset="$3"
 
   local session
-  session="$container"
+  session="$(strip_container_prefix "$container")"
 
   if [[ "$reset" == "true" ]]; then
     container_cmd exec "$container" bash -lc "tmux kill-session -t $(printf '%q' "$session") 2>/dev/null || true"
@@ -978,6 +1001,91 @@ collect_docker_run_args_from_config() {
   fi
 }
 
+build_exposed_environment_json() {
+  local config_json="$1"
+  local cli_params_json="$2"
+  local container_name="$3"
+  local final_image="$4"
+
+  local env_json env_type
+  env_json="$(jq -c '."x-dev".environment // {}' <<<"$config_json")"
+  env_type="$(jq -r 'type? // "null"' <<<"$env_json")"
+
+  if [[ "$env_type" != "object" && "$env_type" != "array" ]]; then
+    printf '{}\n'
+    return
+  fi
+
+  local context_json
+  context_json="$(jq -cn \
+    --argjson cfg "$config_json" \
+    --argjson cli "$cli_params_json" \
+    --arg name "$container_name" \
+    --arg image "$final_image" \
+    '$cfg * $cli + {name:$name, image:$image, host:$name}'
+  )"
+
+  local result='{}'
+  if [[ "$env_type" == "object" ]]; then
+    local k v rendered
+    while IFS=$'\t' read -r k v; do
+      [[ -n "$k" ]] || continue
+      rendered="$(render_template_with_context "$v" "$context_json")"
+      result="$(jq -cn --argjson base "$result" --arg key "$k" --arg value "$rendered" '$base + {($key):$value}')"
+    done < <(jq -r 'to_entries[] | [.key, (.value|tostring)] | @tsv' <<<"$env_json")
+  else
+    local e k v rendered
+    while IFS= read -r e; do
+      [[ "$e" == *=* ]] || continue
+      k="${e%%=*}"
+      v="${e#*=}"
+      rendered="$(render_template_with_context "$v" "$context_json")"
+      result="$(jq -cn --argjson base "$result" --arg key "$k" --arg value "$rendered" '$base + {($key):$value}')"
+    done < <(jq -r '.[] | tostring' <<<"$env_json")
+  fi
+
+  printf '%s\n' "$result"
+}
+
+collect_reference_environment_args() {
+  local config_json="$1"
+  local -n out_ref="$2"
+  out_ref=()
+
+  local -A seen_containers=()
+  local req_container_name
+  while IFS= read -r req_container_name; do
+    [[ -n "$req_container_name" ]] || continue
+
+    local ref_container
+    ref_container="$(maybe_resolve_container_identifier "$req_container_name" 2>/dev/null || true)"
+    [[ -n "$ref_container" ]] || continue
+    if [[ -n "${seen_containers[$ref_container]+x}" ]]; then
+      continue
+    fi
+    seen_containers["$ref_container"]=1
+
+    local exposed_env_json
+    exposed_env_json="$(container_cmd inspect "$ref_container" 2>/dev/null | jq -c --arg k "$DEV_LABEL_EXPOSED_ENV_KEY" '
+      .[0].Config.Labels[$k] // {}
+      | if type == "string" then (try fromjson catch {}) else . end
+      | if type == "object" then with_entries(.value |= tostring) else {} end
+    ')"
+
+    local k v
+    while IFS=$'\t' read -r k v; do
+      [[ -n "$k" ]] || continue
+      out_ref+=("-e" "${k}=${v}")
+    done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' <<<"$exposed_env_json")
+  done < <(
+    jq -r '
+      ."x-dev".requires // []
+      | .[]
+      | strings
+    ' <<<"$config_json"
+  )
+}
+
 resolve_gid_for_host_path() {
   local path="$1"
   if [[ ! -e "$path" ]]; then
@@ -1120,23 +1228,20 @@ apply_chown_paths_json() {
   done < <(jq -r '.[] | select(type=="string" and length > 0)' <<<"$chown_paths_json")
 }
 
-validate_required_params() {
+ensure_required_containers_started() {
   local config_json="$1"
-  local cli_params_json="$2"
 
-  local req_count
-  req_count="$(jq -r '."x-dev".requires // [] | length' <<<"$config_json")"
-
-  local i
-  for ((i=0; i<req_count; i++)); do
-    local req_name
-    req_name="$(jq -r --argjson i "$i" '."x-dev".requires[$i].name // empty' <<<"$config_json")"
-    [[ -n "$req_name" ]] || continue
-
-    local exists
-    exists="$(jq -r --arg name "$req_name" 'has($name)' <<<"$cli_params_json")"
-    [[ "$exists" == "true" ]] || die "missing required parameter: --$req_name"
-  done
+  local req_container_name
+  while IFS= read -r req_container_name; do
+    [[ -n "$req_container_name" ]] || continue
+    "$SCRIPT_PATH" "$req_container_name"
+  done < <(
+    jq -r '
+      ."x-dev".requires // []
+      | .[]
+      | strings
+    ' <<<"$config_json"
+  )
 }
 
 compose_connection_context() {
@@ -1255,9 +1360,13 @@ build_create_command() {
   local current_uid current_gid
   current_uid="$(id -u)"
   current_gid="$(id -g)"
+  local container_hostname
+  container_hostname="$(default_container_alias "$container_name")"
+  local container_alias
+  container_alias="$(default_container_alias "$container_name")"
 
   local -a args=("$CONTAINER_ENGINE" create --name "$container_name")
-  args+=(--hostname "$container_name")
+  args+=(--hostname "$container_hostname")
   args+=(--security-opt "seccomp=unconfined")
   args+=(--cap-add "SYS_ADMIN")
   if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
@@ -1278,6 +1387,12 @@ build_create_command() {
     args+=(--label "${DEV_LABEL_DEFAULT_COMMAND_KEY}=${default_command_label}")
   fi
 
+  local exposed_env_label
+  exposed_env_label="$(build_exposed_environment_json "$config_json" "$cli_params_json" "$container_name" "$final_image")"
+  if [[ "$exposed_env_label" != "{}" ]]; then
+    args+=(--label "${DEV_LABEL_EXPOSED_ENV_KEY}=${exposed_env_label}")
+  fi
+
   local connection_tpl
   connection_tpl="$(jq -r '."x-dev".connection.url // empty' <<<"$config_json")"
   if [[ -n "$connection_tpl" ]]; then
@@ -1286,15 +1401,24 @@ build_create_command() {
 
   args+=(--network "$network")
   args+=(--network-alias "$container_name")
+  if [[ "$container_alias" != "$container_name" ]]; then
+    args+=(--network-alias "$container_alias")
+  fi
 
   local -a aliases=()
   aliases_csv_to_array "$aliases_csv" aliases
   local a
   for a in "${aliases[@]}"; do
+    [[ "$a" != "$container_name" ]] || continue
+    [[ "$a" != "$container_alias" ]] || continue
     args+=(--network-alias "$a")
   done
 
   local -a extra_args=()
+  local -a reference_env_args=()
+  collect_reference_environment_args "$config_json" reference_env_args
+  args+=("${reference_env_args[@]}")
+
   collect_docker_run_args_from_config "$config_json" extra_args
   args+=("${extra_args[@]}")
 
@@ -1496,9 +1620,8 @@ handle_run_target() {
     fi
   fi
 
+  ensure_required_containers_started "$merged_json"
   ensure_default_network "$network"
-
-  validate_required_params "$merged_json" "$cli_params_json"
 
   local created_now="false"
 
@@ -1554,7 +1677,7 @@ handle_run_target() {
     fi
 
     local session
-    session="$final_name"
+    session="$(strip_container_prefix "$final_name")"
 
     if [[ "$created_now" == "true" || "$tmux_reset" == "true" ]]; then
       apply_tmux_layout "$final_name" "$merged_json" "$tmux_reset"
@@ -1562,7 +1685,7 @@ handle_run_target() {
       ensure_tmux_session_exists "$final_name" "$session"
     fi
 
-    attach_tmux_session "$final_name"
+    attach_tmux_session "$final_name" "$session"
     return
   fi
 
@@ -1601,9 +1724,15 @@ cmd_rm() {
     shift
   fi
 
-  [[ $# -eq 1 ]] || die "usage: dev.sh rm [-f|--force] <name|alias>"
+  [[ $# -eq 1 ]] || die "usage: dev.sh rm [-f|--force] <name|alias|folder>"
   local c
-  c="$(resolve_container_identifier "$1")"
+  if [[ -d "$1" ]]; then
+    local workspace_path
+    workspace_path="$(cd "$1" && pwd)"
+    c="$(find_container_by_workspace_path "$workspace_path")" || die "managed workspace container not found for folder: $1"
+  else
+    c="$(resolve_container_identifier "$1")"
+  fi
   if container_is_running "$c"; then
     if [[ "$force" == "true" ]]; then
       container_cmd rm -f "$c" >/dev/null
@@ -1662,12 +1791,29 @@ Usage:
   dev.sh ls
   dev.sh info <name|alias>
   dev.sh stop <name|alias>
-  dev.sh rm [-f|--force] <name|alias>
+  dev.sh rm [-f|--force] <name|alias|folder>
   dev.sh commit <name|alias> [tag]
 
   dev.sh alias add <container> <alias>
   dev.sh alias rm <alias>
 EOF
+}
+
+is_management_subcommand() {
+  local token="${1:-}"
+  case "$token" in
+    ps|ls|info|stop|rm|commit|alias|-h|--help|help)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+looks_like_run_flag() {
+  local token="${1:-}"
+  [[ "$token" == --* ]]
 }
 
 main() {
@@ -1677,6 +1823,13 @@ main() {
 
   local cmd="$1"
   shift
+
+  if [[ -d "$cmd" ]]; then
+    if ! is_management_subcommand "$cmd" || ( [[ $# -gt 0 ]] && looks_like_run_flag "$1" ); then
+      handle_run_target "$cmd" "$@"
+      return
+    fi
+  fi
 
   case "$cmd" in
     ps|ls)

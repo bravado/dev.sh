@@ -6,3 +6,9 @@ x-dev:
   default_command:
     - tmux
     - attach
+    - -d
+  tmux:
+    windows:
+      - name: workspace
+        panes:
+          - cmd: bash

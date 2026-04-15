@@ -35,7 +35,7 @@ bin/dev.sh .
 ```
 
 This will:
-- create/reuse a managed container named as `${DEVSH_PREFIX:-devsh_}<folder>`
+- create/reuse a managed container named as normalized `<folder>`
 - mount the folder into `/workspace`
 - start container if needed
 - attach to tmux
@@ -187,6 +187,31 @@ Supported formats:
 - string: runs as `bash -lc "..."`
 - array: runs as argv
 
+### Expose environment from referenced containers
+
+Catalog templates can expose environment variables for other containers via `x-dev.environment`:
+
+```yaml
+x-dev:
+  environment:
+    DOCKER_HOST: tcp://{{name}}:2375
+    DOCKER_TLS_CERTDIR: ""
+```
+
+When another template lists that container under `x-dev.requires`, those env vars are injected on create:
+
+```yaml
+x-dev:
+  requires:
+    - docker
+```
+
+Behavior:
+- required containers are started in order by running `dev.sh <required>` for each entry
+- if any required container startup fails, the current `dev.sh` command fails
+- if a required managed container exposes `x-dev.environment`, exported variables are added to the new container
+- local `environment:` values still override these injected defaults when keys overlap
+
 ### Tmux layout with custom pane sizes
 
 ```yaml
@@ -229,8 +254,9 @@ dev.sh <folder>
 ```
 
 Behavior:
-- container name defaults to `${DEVSH_PREFIX:-devsh_}` + resolved folder basename (`dev.sh .` works)
+- container name defaults to resolved folder basename (`dev.sh .` works)
 - generated container names normalize `/`, `:`, and `.` to `_`
+- each container is reachable on its networks via a short alias equal to its unprefixed normalized name
 - mounts folder at `/workspace`
 - image comes from catalog/override unless `--image` is provided
 - attaches to tmux
@@ -266,7 +292,7 @@ dev.sh <image[:tag]>
 ```
 
 Behavior:
-- deterministic container name from `${DEVSH_PREFIX:-devsh_}` + image (`/` and `:` -> `_`)
+- deterministic container name from image (`/`, `:`, and `.` -> `_`)
 - starts detached
 - if no command is given:
   - runs `x-dev.default_command` when configured
@@ -353,8 +379,9 @@ dev.sh alias rm <alias>
 - Managed container labels:
   - `dev.managed=true`
   - `dev.name`, `dev.image`, `dev.catalog`, `dev.tag`, `dev.aliases`, `dev.params`
+  - `dev.exposed_environment` (json object from `x-dev.environment`)
   - `dev.default_command` (json)
-- Container hostname is set to the managed container name at creation time.
+- Container hostname is set to the container short alias (`DEVSH_PREFIX` is stripped when present).
 - Container creation always passes host `PUID`/`PGID` (`id -u`/`id -g`) as env vars.
 - Container creation also supports supplemental groups via `x-dev.user.additional_groups` (mapped to `--group-add`).
 - To allow bubblewrap in-container sandboxing, managed containers are created with:
@@ -368,7 +395,6 @@ dev.sh alias rm <alias>
   2. run `dev.sh ...` again
 - Engine autodetection prefers `docker`, fallback `podman`.
 - You can force engine with `CONTAINER_ENGINE=docker` or `CONTAINER_ENGINE=podman`.
-- Container names are prefixed with `DEVSH_PREFIX` (default: `devsh_`).
 - The main `registry.gitlab.com/bravado-hub/dev.sh:*` image is tmux-first by design.
 
 ---
