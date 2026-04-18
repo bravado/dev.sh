@@ -121,7 +121,11 @@ In workspace mode, overrides are loaded from the workspace directory up to `/`:
 
 Merge order is parent -> child, so the closest `.dev.sh.yml` wins.
 
-For non-workspace mode, the current working directory override is used.
+`.dev.sh.yml` overrides are only applied when the selected catalog is `default`:
+- workspace mode (`catalog/default.yml`)
+- image mode fallback to `catalog/default.yml`
+
+For service catalogs (for example `catalog/docker.yml`), `.dev.sh.yml` does not override catalog fields.
 
 ---
 
@@ -166,6 +170,16 @@ x-dev:
 ```
 
 Environment variables in `.dev.sh.yml` string values are expanded (for example `$HOME` or `${HOME}`).
+
+### Enable privileged mode
+
+`dev.sh` supports Docker/Podman `--privileged` through catalog/template or `.dev.sh.yml`:
+
+```yaml
+privileged: true
+```
+
+Default is `false` when omitted.
 
 Volume entries support an extra `:chown` suffix:
 - `source:/target:chown`
@@ -243,9 +257,11 @@ If pane split options are used, `layout` is not auto-applied for that window.
 ## Usage
 
 ```bash
-dev.sh <folder> [--name NAME] [--network NETWORK] [--alias ALIAS] [--image IMAGE] [--tmux-reset] [--rebuild] [--param value ...]
-dev.sh <image[:tag]> [--name NAME] [--network NETWORK] [--alias ALIAS] [--rebuild] [--param value ...] [-- command...]
+dev.sh <folder> [--name NAME] [--network NETWORK] [--alias ALIAS] [--image IMAGE] [--tmux-reset] [--rebuild] [--dry-run] [--param value ...]
+dev.sh <image[:tag]> [--name NAME] [--network NETWORK] [--alias ALIAS] [--rebuild] [--dry-run] [--param value ...] [-- command...]
 ```
+
+`--dry-run` prints the Docker/Podman command(s) that would run and exits without changing containers/networks.
 
 ### Workspace mode
 
@@ -339,6 +355,26 @@ dev.sh info <name|alias>
 
 Shows container details, published ports, and rendered connection template when configured.
 
+### `inspect`
+
+```bash
+dev.sh inspect <name|alias> [docker-inspect-args...]
+```
+
+Runs `docker inspect ...` inside the target managed container.
+The target container must already be running.
+When inspect args are omitted, it defaults to `docker inspect <name|alias>`.
+
+### `logs`
+
+```bash
+dev.sh logs <name|alias> [docker-logs-options...]
+```
+
+Runs host `docker logs ...` for the target managed container.
+The target container must already be running.
+Any extra options (for example `-f`, `--tail 200`) are passed to host `docker logs`.
+
 ### `stop`
 
 ```bash
@@ -382,12 +418,11 @@ dev.sh alias rm <alias>
   - `dev.exposed_environment` (json object from `x-dev.environment`)
   - `dev.default_command` (json)
 - Container hostname is set to the container short alias (`DEVSH_PREFIX` is stripped when present).
-- Container creation always passes host `PUID`/`PGID` (`id -u`/`id -g`) as env vars.
+- For the `default` catalog template, container creation passes host `PUID`/`PGID` (`id -u`/`id -g`) as env vars and sets `--user <uid>:<gid>`.
 - Container creation also supports supplemental groups via `x-dev.user.additional_groups` (mapped to `--group-add`).
-- To allow bubblewrap in-container sandboxing, managed containers are created with:
-  - `--security-opt seccomp=unconfined`
-  - `--cap-add SYS_ADMIN`
-  - Docker only: `--security-opt apparmor=unconfined`
+- To allow bubblewrap in-container sandboxing, `catalog/default.yml` defines:
+  - `security_opt`: `seccomp=unconfined`, `apparmor=unconfined`
+  - `cap_add`: `SYS_ADMIN`
 - Existing containers are reused; config changes require recreate for create-time settings.
 - CLI custom params (`--foo bar`) are persisted in `dev.params` and reused on `--rebuild`; newly passed params override persisted ones.
 - If you change mounts/ports/env for an existing container:

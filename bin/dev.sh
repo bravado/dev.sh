@@ -43,6 +43,18 @@ log() { printf '%s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+print_shell_command() {
+  local part
+  local rendered=""
+  for part in "$@"; do
+    if [[ -n "$rendered" ]]; then
+      rendered+=" "
+    fi
+    rendered+="$(printf '%q' "$part")"
+  done
+  printf '%s\n' "$rendered"
+}
+
 require_cmd() {
   local cmd="$1"
   command -v "$cmd" >/dev/null 2>&1 || die "missing dependency: $cmd"
@@ -248,6 +260,34 @@ exec_in_container_from_command_json() {
   return 1
 }
 
+print_exec_in_container_from_command_json() {
+  local container="$1"
+  local command_json="$2"
+
+  local cmd_type
+  cmd_type="$(jq -r 'type' <<<"$command_json")"
+
+  if [[ "$cmd_type" == "string" ]]; then
+    local cmd
+    cmd="$(jq -r '.' <<<"$command_json")"
+    print_shell_command "$CONTAINER_ENGINE" exec -it "$container" bash -lc "$cmd"
+    return 0
+  fi
+
+  if [[ "$cmd_type" == "array" ]]; then
+    local -a cmd_parts=()
+    local part
+    while IFS= read -r part; do
+      cmd_parts+=("$part")
+    done < <(jq -r '.[]' <<<"$command_json")
+    [[ ${#cmd_parts[@]} -gt 0 ]] || return 1
+    print_shell_command "$CONTAINER_ENGINE" exec -it "$container" "${cmd_parts[@]}"
+    return 0
+  fi
+
+  return 1
+}
+
 catalog_path_for_service() {
   local service="$1"
   printf '%s/%s.yml' "$CATALOG_DIR" "$service"
@@ -352,6 +392,19 @@ merge_json_objects() {
   local base="$1"
   local override="$2"
   jq -cn --argjson a "$base" --argjson b "$override" '$a * $b' | jq -c '.'
+}
+
+merge_catalog_with_project_overrides() {
+  local catalog_json="$1"
+  local project_json="$2"
+  local catalog_name="$3"
+
+  if [[ "$catalog_name" == "$WORKSPACE_DEFAULT_CATALOG" ]]; then
+    merge_json_objects "$catalog_json" "$project_json"
+    return
+  fi
+
+  printf '%s\n' "$catalog_json"
 }
 
 resolve_catalog_for_target() {
@@ -775,7 +828,7 @@ print_info() {
     catalog_path="$(catalog_path_for_service "$catalog_name")"
     catalog_json="$(load_catalog_json "$catalog_path")"
     project_json="$(load_project_override_json)"
-    merged_config="$(merge_json_objects "$catalog_json" "$project_json")"
+    merged_config="$(merge_catalog_with_project_overrides "$catalog_json" "$project_json" "$catalog_name")"
     context_json="$(jq -cn \
       --argjson cfg "$merged_config" \
       --arg name "$container" \
@@ -999,6 +1052,85 @@ collect_docker_run_args_from_config() {
   if [[ -n "$wd" ]]; then
     out_ref+=("-w" "$wd")
   fi
+
+  local -A seen_security_opt=()
+  local security_opt
+  while IFS= read -r security_opt; do
+    [[ -n "$security_opt" ]] || continue
+    if [[ -z "${seen_security_opt[$security_opt]+x}" ]]; then
+      seen_security_opt["$security_opt"]=1
+      out_ref+=(--security-opt "$security_opt")
+    fi
+  done < <(
+    jq -r '
+      .security_opt // []
+      | if type == "array" then . else [.] end
+      | .[]
+      | tostring
+    ' <<<"$config_json"
+  )
+
+  local -A seen_cap_add=()
+  local cap_add
+  while IFS= read -r cap_add; do
+    [[ -n "$cap_add" ]] || continue
+    if [[ -z "${seen_cap_add[$cap_add]+x}" ]]; then
+      seen_cap_add["$cap_add"]=1
+      out_ref+=(--cap-add "$cap_add")
+    fi
+  done < <(
+    jq -r '
+      .cap_add // []
+      | if type == "array" then . else [.] end
+      | .[]
+      | tostring
+    ' <<<"$config_json"
+  )
+
+  local -A seen_device=()
+  local device
+  while IFS= read -r device; do
+    [[ -n "$device" ]] || continue
+    if [[ -z "${seen_device[$device]+x}" ]]; then
+      seen_device["$device"]=1
+      out_ref+=(--device "$device")
+    fi
+  done < <(
+    jq -r '
+      .devices // []
+      | if type == "array" then . else [.] end
+      | .[]
+      | tostring
+    ' <<<"$config_json"
+  )
+
+  local -A seen_sysctl=()
+  local sysctl
+  while IFS= read -r sysctl; do
+    [[ -n "$sysctl" ]] || continue
+    # Normalize accidental quoted RHS forms like key="a b" or key='a b'.
+    if [[ "$sysctl" =~ ^([^=]+)=\"(.*)\"$ ]]; then
+      sysctl="${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"
+    elif [[ "$sysctl" =~ ^([^=]+)=\'(.*)\'$ ]]; then
+      sysctl="${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"
+    fi
+    if [[ -z "${seen_sysctl[$sysctl]+x}" ]]; then
+      seen_sysctl["$sysctl"]=1
+      out_ref+=(--sysctl "$sysctl")
+    fi
+  done < <(
+    jq -r '
+      .sysctl // []
+      | if type == "object" then
+          [to_entries[] | "\(.key)=\(.value|tostring)"]
+        elif type == "array" then
+          [.[] | tostring]
+        else
+          [tostring]
+        end
+      | .[]
+    ' <<<"$config_json"
+  )
 }
 
 build_exposed_environment_json() {
@@ -1260,17 +1392,19 @@ parse_run_flags() {
   local -n name_ref="$3"
   local -n tmux_reset_ref="$4"
   local -n rebuild_ref="$5"
-  local -n cli_params_json_ref="$6"
-  local -n image_ref="$7"
-  local -n exec_opts_ref="$8"
-  local -n cmd_ref="$9"
-  shift 9
+  local -n dry_run_ref="$6"
+  local -n cli_params_json_ref="$7"
+  local -n image_ref="$8"
+  local -n exec_opts_ref="$9"
+  local -n cmd_ref="${10}"
+  shift 10
 
   alias_ref=""
   network_ref="$DEFAULT_NETWORK"
   name_ref=""
   tmux_reset_ref="false"
   rebuild_ref="false"
+  dry_run_ref="false"
   cli_params_json_ref='{}'
   image_ref=""
   exec_opts_ref=()
@@ -1299,6 +1433,10 @@ parse_run_flags() {
         ;;
       --rebuild)
         rebuild_ref="true"
+        shift
+        ;;
+      --dry-run)
+        dry_run_ref="true"
         shift
         ;;
       --image)
@@ -1357,6 +1495,7 @@ build_create_command() {
   local config_json="$8"
   local cli_params_json="${9:-"{}"}"
   local workspace_dir="${10:-}"
+  local dry_run="${11:-false}"
   local current_uid current_gid
   current_uid="$(id -u)"
   current_gid="$(id -g)"
@@ -1366,12 +1505,20 @@ build_create_command() {
   container_alias="$(default_container_alias "$container_name")"
 
   local -a args=("$CONTAINER_ENGINE" create --name "$container_name")
+  local privileged_mode
+  privileged_mode="$(jq -r '.privileged // false' <<<"$config_json")"
+  case "$privileged_mode" in
+    true)
+      args+=(--privileged)
+      ;;
+    false)
+      ;;
+    *)
+      die "invalid 'privileged' value in config (expected boolean true/false)"
+      ;;
+  esac
+
   args+=(--hostname "$container_hostname")
-  args+=(--security-opt "seccomp=unconfined")
-  args+=(--cap-add "SYS_ADMIN")
-  if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
-    args+=(--security-opt "apparmor=unconfined")
-  fi
 
   args+=(--label "${DEV_LABEL_MANAGED_KEY}=${DEV_LABEL_MANAGED_VAL}")
   args+=(--label "${DEV_LABEL_NAME_KEY}=${container_name}")
@@ -1429,9 +1576,11 @@ build_create_command() {
     args+=(--group-add "$group_spec")
   done
 
-  args+=(--user "${current_uid}:${current_gid}")
-  args+=("-e" "PUID=${current_uid}")
-  args+=("-e" "PGID=${current_gid}")
+  if [[ "$catalog_name" == "$WORKSPACE_DEFAULT_CATALOG" ]]; then
+    args+=(--user "${current_uid}:${current_gid}")
+    args+=("-e" "PUID=${current_uid}")
+    args+=("-e" "PGID=${current_gid}")
+  fi
 
   if [[ "$mode" == "workspace" ]]; then
     args+=("-v" "${workspace_dir}:${WORKSPACE_MOUNT_PATH}")
@@ -1453,6 +1602,11 @@ build_create_command() {
     done < <(jq -r '.command[]' <<<"$config_json")
   fi
 
+  if [[ "$dry_run" == "true" ]]; then
+    print_shell_command "${args[@]}"
+    return
+  fi
+
   "${args[@]}" >/dev/null
 }
 
@@ -1460,10 +1614,10 @@ handle_run_target() {
   local target="$1"
   shift
 
-  local alias_name network custom_name tmux_reset rebuild cli_params_json explicit_image
+  local alias_name network custom_name tmux_reset rebuild dry_run cli_params_json explicit_image
   local -a exec_opts
   local -a runtime_cmd
-  parse_run_flags alias_name network custom_name tmux_reset rebuild cli_params_json explicit_image exec_opts runtime_cmd "$@"
+  parse_run_flags alias_name network custom_name tmux_reset rebuild dry_run cli_params_json explicit_image exec_opts runtime_cmd "$@"
 
   local existing_container
   existing_container="$(maybe_resolve_container_identifier "$target" 2>/dev/null || true)"
@@ -1475,6 +1629,23 @@ handle_run_target() {
     [[ "$tmux_reset" == "false" ]] || die "--tmux-reset is not supported when targeting an existing container"
     [[ -z "$explicit_image" ]] || die "--image is not supported when targeting an existing container"
     [[ "$cli_params_json" == "{}" ]] || die "--param flags are not supported when targeting an existing container"
+
+    if [[ "$dry_run" == "true" ]]; then
+      if ! container_is_running "$existing_container"; then
+        print_shell_command "$CONTAINER_ENGINE" start "$existing_container"
+      fi
+      if [[ ${#runtime_cmd[@]} -gt 0 ]]; then
+        print_shell_command "$CONTAINER_ENGINE" exec "${exec_opts[@]}" -it "$existing_container" "${runtime_cmd[@]}"
+        return
+      fi
+
+      local default_cmd_label
+      default_cmd_label="$(container_cmd inspect -f "{{ index .Config.Labels \"$DEV_LABEL_DEFAULT_COMMAND_KEY\" }}" "$existing_container" 2>/dev/null || true)"
+      if [[ -n "$default_cmd_label" ]] && print_exec_in_container_from_command_json "$existing_container" "$default_cmd_label"; then
+        return
+      fi
+      return
+    fi
 
     start_container_if_needed "$existing_container"
 
@@ -1541,7 +1712,7 @@ handle_run_target() {
   fi
 
   local merged_json
-  merged_json="$(merge_json_objects "$catalog_json" "$project_json")"
+  merged_json="$(merge_catalog_with_project_overrides "$catalog_json" "$project_json" "$catalog_name")"
 
   local -a chown_paths=()
   collect_chown_paths_from_config "$merged_json" chown_paths
@@ -1620,18 +1791,7 @@ handle_run_target() {
     fi
   fi
 
-  ensure_required_containers_started "$merged_json"
-  ensure_default_network "$network"
-
   local created_now="false"
-
-  if container_exists "$final_name"; then
-    container_is_managed "$final_name" || die "container name conflict: '$final_name' exists and is not managed"
-    if [[ "$rebuild" == "true" ]]; then
-      container_cmd rm -f "$final_name" >/dev/null
-      created_now="true"
-    fi
-  fi
 
   local aliases_csv=""
   if [[ -n "$alias_name" ]]; then
@@ -1649,6 +1809,61 @@ handle_run_target() {
     aliases_csv="$(get_container_aliases_csv "$existing_container")"
   fi
 
+  local auto_target_alias=""
+  if [[ "$mode" == "image" ]]; then
+    auto_target_alias="$(normalize_name "$target")"
+  fi
+
+  if [[ -n "$auto_target_alias" ]]; then
+    local container_short_alias
+    container_short_alias="$(default_container_alias "$final_name")"
+
+    if [[ "$auto_target_alias" != "$final_name" && "$auto_target_alias" != "$container_short_alias" ]]; then
+      local alias_existing
+      alias_existing="$(find_container_by_alias "$auto_target_alias" 2>/dev/null || true)"
+      if [[ -n "$alias_existing" ]]; then
+        if [[ "$rebuild" == "true" && ( "$alias_existing" == "$final_name" || "$alias_existing" == "$existing_container" ) ]]; then
+          :
+        else
+          die "alias '$auto_target_alias' already exists on container '$alias_existing'"
+        fi
+      fi
+
+      local -a current_aliases=()
+      aliases_csv_to_array "$aliases_csv" current_aliases
+
+      local has_auto_alias="false"
+      local existing_alias
+      for existing_alias in "${current_aliases[@]}"; do
+        if [[ "$existing_alias" == "$auto_target_alias" ]]; then
+          has_auto_alias="true"
+          break
+        fi
+      done
+
+      if [[ "$has_auto_alias" == "false" ]]; then
+        current_aliases+=("$auto_target_alias")
+        aliases_csv="$(array_to_aliases_csv "${current_aliases[@]}")"
+      fi
+    fi
+  fi
+
+  if [[ "$dry_run" == "true" ]]; then
+    build_create_command "$mode" "$final_name" "$final_image" "$catalog_name" "$final_tag" "$aliases_csv" "$network" "$merged_json" "$cli_params_json" "$workspace_path" "true"
+    return
+  fi
+
+  ensure_required_containers_started "$merged_json"
+  ensure_default_network "$network"
+
+  if container_exists "$final_name"; then
+    container_is_managed "$final_name" || die "container name conflict: '$final_name' exists and is not managed"
+    if [[ "$rebuild" == "true" ]]; then
+      container_cmd rm -f "$final_name" >/dev/null
+      created_now="true"
+    fi
+  fi
+
   if [[ "$rebuild" == "true" && -n "$legacy_existing_container" ]] && container_exists "$legacy_existing_container"; then
     container_cmd rm -f "$legacy_existing_container" >/dev/null
     created_now="true"
@@ -1657,6 +1872,16 @@ handle_run_target() {
   if ! container_exists "$final_name"; then
     created_now="true"
     build_create_command "$mode" "$final_name" "$final_image" "$catalog_name" "$final_tag" "$aliases_csv" "$network" "$merged_json" "$cli_params_json" "$workspace_path"
+  fi
+
+  if [[ "$mode" == "image" && -n "$auto_target_alias" ]]; then
+    local alias_existing_now
+    alias_existing_now="$(find_container_by_alias "$auto_target_alias" 2>/dev/null || true)"
+    if [[ -z "$alias_existing_now" ]]; then
+      add_alias_to_container "$final_name" "$auto_target_alias"
+    elif [[ "$alias_existing_now" != "$final_name" ]]; then
+      die "alias '$auto_target_alias' already exists on container '$alias_existing_now'"
+    fi
   fi
 
   start_container_if_needed "$final_name"
@@ -1706,6 +1931,28 @@ handle_run_target() {
 cmd_info() {
   [[ $# -eq 1 ]] || die "usage: dev.sh info <name|alias>"
   print_info "$1"
+}
+
+cmd_inspect() {
+  [[ $# -ge 1 ]] || die "usage: dev.sh inspect <name|alias> [docker-inspect-args...]"
+  local c="$1"
+  shift
+  c="$(resolve_container_identifier "$c")"
+  container_is_running "$c" || die "container '$c' is not running"
+  if [[ $# -eq 0 ]]; then
+    container_cmd exec "$c" docker inspect "$c"
+    return
+  fi
+  container_cmd exec "$c" docker inspect "$@"
+}
+
+cmd_logs() {
+  [[ $# -ge 1 ]] || die "usage: dev.sh logs <name|alias> [docker-logs-options...]"
+  local c="$1"
+  shift
+  c="$(resolve_container_identifier "$c")"
+  container_is_running "$c" || die "container '$c' is not running"
+  container_cmd logs "$@" "$c"
 }
 
 cmd_stop() {
@@ -1810,12 +2057,14 @@ cmd_alias() {
 usage() {
   cat <<'EOF'
 Usage:
-  dev.sh <folder> [--name NAME] [--network NETWORK] [--alias ALIAS] [--image IMAGE] [--tmux-reset] [--rebuild] [--param value ...]
-  dev.sh <image[:tag]> [--name NAME] [--network NETWORK] [--alias ALIAS] [--rebuild] [--param value ...] [-- command...]
+  dev.sh <folder> [--name NAME] [--network NETWORK] [--alias ALIAS] [--image IMAGE] [--tmux-reset] [--rebuild] [--dry-run] [--param value ...]
+  dev.sh <image[:tag]> [--name NAME] [--network NETWORK] [--alias ALIAS] [--rebuild] [--dry-run] [--param value ...] [-- command...]
 
   dev.sh ps
   dev.sh ls
   dev.sh info <name|alias>
+  dev.sh inspect <name|alias> [docker-inspect-args...]
+  dev.sh logs <name|alias> [docker-logs-options...]
   dev.sh cd <name>
   dev.sh stop <name|alias>
   dev.sh rm [-f|--force] <name|alias|folder>
@@ -1829,7 +2078,7 @@ EOF
 is_management_subcommand() {
   local token="${1:-}"
   case "$token" in
-    ps|ls|info|cd|stop|rm|commit|alias|-h|--help|help)
+    ps|ls|info|inspect|logs|cd|stop|rm|commit|alias|-h|--help|help)
       return 0
       ;;
     *)
@@ -1865,6 +2114,12 @@ main() {
       ;;
     info)
       cmd_info "$@"
+      ;;
+    inspect)
+      cmd_inspect "$@"
+      ;;
+    logs)
+      cmd_logs "$@"
       ;;
     cd)
       cmd_cd "$@"
