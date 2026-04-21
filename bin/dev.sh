@@ -15,6 +15,7 @@ DEV_LABEL_EXPOSED_ENV_KEY="dev.exposed_environment"
 DEFAULT_NETWORK="dev_default"
 PROJECT_OVERRIDE_FILE=".dev.sh.yml"
 WORKSPACE_DEFAULT_CATALOG="default"
+# Legacy destination kept for backward compatibility with older containers.
 WORKSPACE_MOUNT_PATH="/workspace"
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
 DEVSH_PREFIX="${DEVSH_PREFIX:-devsh_}"
@@ -577,11 +578,7 @@ find_container_by_workspace_path() {
     [[ -n "$name" ]] || continue
 
     local source
-    source="$(
-      container_cmd inspect "$name" 2>/dev/null \
-        | jq -r --arg dst "$WORKSPACE_MOUNT_PATH" '.[0].Mounts[]? | select(.Destination == $dst) | .Source' \
-        | head -n1
-    )"
+    source="$(workspace_source_for_container "$name")"
 
     if [[ "$source" == "$workspace_path" ]]; then
       if [[ -n "$matched" ]]; then
@@ -593,6 +590,48 @@ find_container_by_workspace_path() {
 
   [[ -n "$matched" ]] || return 1
   printf '%s\n' "$matched"
+}
+
+workspace_source_for_container() {
+  local container="$1"
+
+  container_cmd inspect "$container" 2>/dev/null \
+    | jq -r --arg legacy_dst "$WORKSPACE_MOUNT_PATH" '
+      (
+        [ .[0].Mounts[]?
+          | select(.Type == "bind" and (.Source // "") != "" and (.Destination // "") != "")
+          | select(.Source == .Destination)
+          | .Source
+        ][0]
+      ) // (
+        [ .[0].Mounts[]?
+          | select((.Destination // "") == $legacy_dst and (.Source // "") != "")
+          | .Source
+        ][0]
+      ) // ""
+    ' \
+    | head -n1
+}
+
+workspace_container_path_for_container() {
+  local container="$1"
+
+  container_cmd inspect "$container" 2>/dev/null \
+    | jq -r --arg legacy_dst "$WORKSPACE_MOUNT_PATH" '
+      (
+        [ .[0].Mounts[]?
+          | select(.Type == "bind" and (.Source // "") != "" and (.Destination // "") != "")
+          | select(.Source == .Destination)
+          | .Destination
+        ][0]
+      ) // (
+        [ .[0].Mounts[]?
+          | select((.Destination // "") == $legacy_dst and (.Source // "") != "")
+          | .Destination
+        ][0]
+      ) // ""
+    ' \
+    | head -n1
 }
 
 assert_alias_unique() {
@@ -722,11 +761,7 @@ print_ps() {
     image="$(container_cmd inspect -f '{{.Config.Image}}' "$name")"
     status="$(container_cmd inspect -f '{{.State.Status}}' "$name")"
     display_name="$(strip_container_prefix "$name")"
-    workspace="$(
-      container_cmd inspect "$name" 2>/dev/null \
-        | jq -r --arg dst "$WORKSPACE_MOUNT_PATH" '.[0].Mounts[]? | select(.Destination == $dst) | .Source' \
-        | head -n1
-    )"
+    workspace="$(workspace_source_for_container "$name")"
     params="$(
       container_cmd inspect "$name" 2>/dev/null \
         | jq -r --arg k "$DEV_LABEL_PARAMS_KEY" '
@@ -852,13 +887,24 @@ start_container_if_needed() {
 ensure_tmux_session_exists() {
   local container="$1"
   local session="$2"
+  local start_dir="${3:-}"
 
-  container_cmd exec "$container" sh -c "
-    tmux set-option -g default-shell /bin/bash
-    tmux set-option -g default-command 'exec /bin/bash'
-    tmux set-environment -g PATH \"\$PATH\"
-    tmux has-session -t $(printf '%q' "$session") 2>/dev/null || tmux new-session -d -s $(printf '%q' "$session") 'exec /bin/bash'
-  "
+  container_cmd exec "$container" tmux set-option -g default-shell /bin/bash
+  container_cmd exec "$container" tmux set-option -g default-command 'exec /bin/bash'
+  container_cmd exec "$container" tmux set-environment -g PATH "$PATH"
+
+  if [[ -n "$start_dir" ]]; then
+    container_cmd exec "$container" tmux set-option -g default-path "$start_dir" >/dev/null 2>&1 || true
+    container_cmd exec "$container" tmux set-option -t "$session" default-path "$start_dir" >/dev/null 2>&1 || true
+  fi
+
+  if ! container_cmd exec "$container" tmux has-session -t "$session" >/dev/null 2>&1; then
+    if [[ -n "$start_dir" ]]; then
+      container_cmd exec "$container" tmux new-session -d -s "$session" -c "$start_dir" 'exec /bin/bash'
+    else
+      container_cmd exec "$container" tmux new-session -d -s "$session" 'exec /bin/bash'
+    fi
+  fi
 }
 
 sync_tmux_environment() {
@@ -871,6 +917,7 @@ sync_tmux_environment() {
 attach_tmux_session() {
   local container="$1"
   local session="${2:-}"
+  local start_dir="${3:-}"
   local tries=30
   local i
 
@@ -886,9 +933,7 @@ attach_tmux_session() {
 
     # Ensure a usable session exists even during first-boot races.
     if [[ -n "$session" ]]; then
-      container_cmd exec "$container" sh -c \
-        "tmux has-session -t $(printf '%q' "$session") 2>/dev/null || tmux new-session -d -s $(printf '%q' "$session") 'exec /bin/bash'" \
-        >/dev/null 2>&1 || true
+      ensure_tmux_session_exists "$container" "$session" "$start_dir" >/dev/null 2>&1 || true
     elif ! container_cmd exec "$container" tmux ls >/dev/null 2>&1; then
       container_cmd exec "$container" tmux new-session -d 'exec /bin/bash' >/dev/null 2>&1 || true
     fi
@@ -902,6 +947,7 @@ apply_tmux_layout() {
   local container="$1"
   local config_json="$2"
   local reset="$3"
+  local start_dir="${4:-}"
 
   local session
   session="$(strip_container_prefix "$container")"
@@ -910,7 +956,7 @@ apply_tmux_layout() {
     container_cmd exec "$container" bash -lc "tmux kill-session -t $(printf '%q' "$session") 2>/dev/null || true"
   fi
 
-  ensure_tmux_session_exists "$container" "$session"
+  ensure_tmux_session_exists "$container" "$session" "$start_dir"
 
   local windows_count
   windows_count="$(jq -r '."x-dev".tmux.windows // [] | length' <<<"$config_json")"
@@ -1583,8 +1629,8 @@ build_create_command() {
   fi
 
   if [[ "$mode" == "workspace" ]]; then
-    args+=("-v" "${workspace_dir}:${WORKSPACE_MOUNT_PATH}")
-    args+=("-w" "$WORKSPACE_MOUNT_PATH")
+    args+=("-v" "${workspace_dir}:${workspace_dir}")
+    args+=("-w" "$workspace_dir")
   fi
 
   args+=("$final_image")
@@ -1668,11 +1714,7 @@ handle_run_target() {
   if [[ -d "$target" ]]; then
     mode="workspace"
   elif [[ -n "$existing_container" && "$rebuild" == "true" ]]; then
-    existing_workspace_path="$(
-      container_cmd inspect "$existing_container" 2>/dev/null \
-        | jq -r --arg dst "$WORKSPACE_MOUNT_PATH" '.[0].Mounts[]? | select(.Destination == $dst) | .Source' \
-        | head -n1
-    )"
+    existing_workspace_path="$(workspace_source_for_container "$existing_container")"
     if [[ -n "$existing_workspace_path" && -d "$existing_workspace_path" ]]; then
       mode="workspace"
     fi
@@ -1896,6 +1938,9 @@ handle_run_target() {
   fi
 
   if [[ "$mode" == "workspace" ]]; then
+    local workspace_container_path
+    workspace_container_path="$workspace_path"
+
     if [[ ${#runtime_cmd[@]} -gt 0 ]]; then
       container_cmd exec "${exec_opts[@]}" -it "$final_name" "${runtime_cmd[@]}"
       return
@@ -1904,13 +1949,21 @@ handle_run_target() {
     local session
     session="$(strip_container_prefix "$final_name")"
 
-    if [[ "$created_now" == "true" || "$tmux_reset" == "true" ]]; then
-      apply_tmux_layout "$final_name" "$merged_json" "$tmux_reset"
-    else
-      ensure_tmux_session_exists "$final_name" "$session"
+    if [[ "$created_now" != "true" ]]; then
+      local detected_workspace_container_path
+      detected_workspace_container_path="$(workspace_container_path_for_container "$final_name")"
+      if [[ -n "$detected_workspace_container_path" ]]; then
+        workspace_container_path="$detected_workspace_container_path"
+      fi
     fi
 
-    attach_tmux_session "$final_name" "$session"
+    if [[ "$created_now" == "true" || "$tmux_reset" == "true" ]]; then
+      apply_tmux_layout "$final_name" "$merged_json" "$tmux_reset" "$workspace_container_path"
+    else
+      ensure_tmux_session_exists "$final_name" "$session" "$workspace_container_path"
+    fi
+
+    attach_tmux_session "$final_name" "$session" "$workspace_container_path"
     return
   fi
 
@@ -2003,11 +2056,7 @@ cmd_cd() {
   fi
 
   local workspace_path
-  workspace_path="$(
-    container_cmd inspect "$c" 2>/dev/null \
-      | jq -r --arg dst "$WORKSPACE_MOUNT_PATH" '.[0].Mounts[]? | select(.Destination == $dst) | .Source' \
-      | head -n1
-  )"
+  workspace_path="$(workspace_source_for_container "$c")"
 
   if [[ -z "$workspace_path" || ! -d "$workspace_path" ]]; then
     die "$requested_name workspace is not up"
