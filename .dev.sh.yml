@@ -15,7 +15,7 @@ x-dev:
     windows:
       - name: workspace
         panes:
-          - cmd: codex
+          - cmd: codex --sandbox danger-full-access
           - split: h
             size_percent: 90 
             cmd: nvim

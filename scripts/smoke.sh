@@ -18,16 +18,29 @@ normalize_name() {
   printf '%s' "$raw"
 }
 
+apply_container_prefix() {
+  local raw="$1"
+  local prefix="${DEVSH_PREFIX:-devsh_}"
+  if [[ -n "$prefix" && "$raw" == "$prefix"* ]]; then
+    printf '%s' "$raw"
+    return
+  fi
+  printf '%s%s' "$prefix" "$raw"
+}
+
 NAME="$(normalize_name "$NAME_RAW")"
+CONTAINER_NAME="$(apply_container_prefix "$NAME")"
 TAG_EXPLICIT="smoke-explicit-tag"
-TAG_DEFAULT="bravado/dev.sh:${NAME}"
+TAG_DEFAULT="bravado/dev.sh:${CONTAINER_NAME}"
 TAG_CUSTOM="bravado/dev.sh:${TAG_EXPLICIT}"
 NAME_CMD_RAW="${NAME_RAW}-cmd"
 NAME_CMD="$(normalize_name "${NAME_CMD_RAW}")"
+CONTAINER_NAME_CMD="$(apply_container_prefix "$NAME_CMD")"
 TMP_DIR="$(mktemp -d)"
 GOOD_CFG_DIR="${TMP_DIR}/cfg.good"
 BAD_CFG_DIR="${TMP_DIR}/cfg.bad"
 CMD_COLLISION_DIR="${GOOD_CFG_DIR}/info"
+SAME_PATH_BIND_DIR="${TMP_DIR}/same-path-bind"
 WORKSPACE_PREFIX="smokepfx_"
 WORKSPACE_NAME=""
 
@@ -43,8 +56,8 @@ if [[ -z "${CONTAINER_ENGINE}" ]]; then
 fi
 
 cleanup() {
-  "${CONTAINER_ENGINE}" rm -f "${NAME}" >/dev/null 2>&1 || true
-  "${CONTAINER_ENGINE}" rm -f "${NAME_CMD}" >/dev/null 2>&1 || true
+  "${CONTAINER_ENGINE}" rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  "${CONTAINER_ENGINE}" rm -f "${CONTAINER_NAME_CMD}" >/dev/null 2>&1 || true
   [[ -n "${WORKSPACE_NAME}" ]] && "${CONTAINER_ENGINE}" rm -f "${WORKSPACE_NAME}" >/dev/null 2>&1 || true
   "${CONTAINER_ENGINE}" volume rm -f "${VOLUME_NAME}" >/dev/null 2>&1 || true
   "${CONTAINER_ENGINE}" image rm -f "${TAG_DEFAULT}" >/dev/null 2>&1 || true
@@ -55,12 +68,16 @@ cleanup() {
 cleanup
 trap cleanup EXIT
 
-mkdir -p "${GOOD_CFG_DIR}" "${BAD_CFG_DIR}" "${CMD_COLLISION_DIR}"
+mkdir -p "${GOOD_CFG_DIR}" "${BAD_CFG_DIR}" "${CMD_COLLISION_DIR}" "${SAME_PATH_BIND_DIR}"
 WORKSPACE_NAME="${WORKSPACE_PREFIX}$(normalize_name "$(basename "${GOOD_CFG_DIR}")")"
 
 cat > "${GOOD_CFG_DIR}/.dev.sh.yml" <<EOF
 volumes:
   - ${VOLUME_NAME}:/home/app/.npm:chown
+  - ${SAME_PATH_BIND_DIR}:${SAME_PATH_BIND_DIR}:ro
+x-dev:
+  tmux:
+    session: smoke-workspace
 EOF
 
 cat > "${BAD_CFG_DIR}/.dev.sh.yml" <<EOF
@@ -75,10 +92,10 @@ echo "[smoke] create with normalized --name and named-volume :chown"
 )
 
 echo "[smoke] verify normalized container name"
-test "$("${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fx "${NAME}")" = "${NAME}"
+test "$("${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fx "${CONTAINER_NAME}")" = "${CONTAINER_NAME}"
 
 echo "[smoke] verify :chown applied on creation for named volume"
-owner="$("${CONTAINER_ENGINE}" exec "${NAME}" sh -c 'stat -c "%U:%G" /home/app/.npm 2>/dev/null || stat -f "%Su:%Sg" /home/app/.npm')"
+owner="$("${CONTAINER_ENGINE}" exec "${CONTAINER_NAME}" sh -c 'stat -c "%U:%G" /home/app/.npm 2>/dev/null || stat -f "%Su:%Sg" /home/app/.npm')"
 if [[ "${owner}" != "app:app" ]]; then
   echo "[smoke] ERROR: expected /home/app/.npm owner app:app, got ${owner}" >&2
   exit 1
@@ -111,12 +128,43 @@ if ! "${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fxq "${WORKSPACE_
   cat /tmp/smoke_workspace_prefix.log >&2 || true
   exit 1
 fi
+if ! "${CONTAINER_ENGINE}" exec "${WORKSPACE_NAME}" tmux has-session -t smoke-workspace >/dev/null 2>&1; then
+  echo "[smoke] ERROR: expected tmux session smoke-workspace to exist" >&2
+  cat /tmp/smoke_workspace_prefix.log >&2 || true
+  exit 1
+fi
 # workspace mode may fail in non-interactive runs after create/start while trying to attach tmux.
 if [[ "${workspace_rc}" -ne 0 ]] && ! grep -Eq 'input device is not a TTY|failed to attach tmux session' /tmp/smoke_workspace_prefix.log; then
   echo "[smoke] ERROR: unexpected failure while testing workspace DEVSH_PREFIX" >&2
   cat /tmp/smoke_workspace_prefix.log >&2 || true
   exit 1
 fi
+
+echo "[smoke] restart stopped workspace by name restores tmux layout"
+DEVSH_PREFIX="${WORKSPACE_PREFIX}" "${DEV_SH}" stop "${WORKSPACE_NAME}"
+set +e
+(
+  cd "${GOOD_CFG_DIR}"
+  DEVSH_PREFIX="${WORKSPACE_PREFIX}" "${DEV_SH}" "${WORKSPACE_NAME}"
+) >/tmp/smoke_restart_workspace.log 2>&1
+restart_rc=$?
+set -e
+if [[ "${restart_rc}" -ne 0 ]] && ! grep -Eq 'input device is not a TTY|failed to attach tmux session' /tmp/smoke_restart_workspace.log; then
+  echo "[smoke] ERROR: unexpected failure while restarting stopped workspace by name" >&2
+  cat /tmp/smoke_restart_workspace.log >&2 || true
+  exit 1
+fi
+if ! "${CONTAINER_ENGINE}" exec "${WORKSPACE_NAME}" tmux has-session -t smoke-workspace >/dev/null 2>&1; then
+  echo "[smoke] ERROR: expected tmux session smoke-workspace after restart by name" >&2
+  cat /tmp/smoke_restart_workspace.log >&2 || true
+  exit 1
+fi
+if ! "${CONTAINER_ENGINE}" exec "${WORKSPACE_NAME}" tmux list-windows -t smoke-workspace -F '#{window_name}' | grep -Fxq workspace; then
+  echo "[smoke] ERROR: expected workspace tmux window after restart by name" >&2
+  cat /tmp/smoke_restart_workspace.log >&2 || true
+  exit 1
+fi
+
 (
   cd "${GOOD_CFG_DIR}"
   DEVSH_PREFIX="${WORKSPACE_PREFIX}" "${DEV_SH}" rm -f .
@@ -136,23 +184,31 @@ echo "[smoke] alias rm"
 "${DEV_SH}" alias rm "${ALIAS}"
 
 echo "[smoke] rebuild recreates container"
-id_before="$("${CONTAINER_ENGINE}" inspect -f '{{.Id}}' "${NAME}")"
+id_before="$("${CONTAINER_ENGINE}" inspect -f '{{.Id}}' "${CONTAINER_NAME}")"
 (
   cd "${GOOD_CFG_DIR}"
   "${DEV_SH}" "${IMAGE}" --name "${NAME_RAW}" --rebuild
 )
-id_after="$("${CONTAINER_ENGINE}" inspect -f '{{.Id}}' "${NAME}")"
+id_after="$("${CONTAINER_ENGINE}" inspect -f '{{.Id}}' "${CONTAINER_NAME}")"
 if [[ "${id_before}" == "${id_after}" ]]; then
   echo "[smoke] ERROR: --rebuild did not recreate container" >&2
   exit 1
 fi
 
 echo "[smoke] directory named like subcommand works with --rebuild"
+set +e
 (
   cd "${GOOD_CFG_DIR}"
   "${DEV_SH}" info --name "${NAME_CMD_RAW}" --image "${IMAGE}" --rebuild
-)
-test "$("${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fx "${NAME_CMD}")" = "${NAME_CMD}"
+)>/tmp/smoke_cmd_collision.log 2>&1
+cmd_collision_rc=$?
+set -e
+if [[ "${cmd_collision_rc}" -ne 0 ]] && ! grep -Eq 'input device is not a TTY|failed to attach tmux session' /tmp/smoke_cmd_collision.log; then
+  echo "[smoke] ERROR: unexpected failure while testing directory named like subcommand" >&2
+  cat /tmp/smoke_cmd_collision.log >&2 || true
+  exit 1
+fi
+test "$("${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fx "${CONTAINER_NAME_CMD}")" = "${CONTAINER_NAME_CMD}"
 
 echo "[smoke] commit with default tag"
 commit_default_out="$("${DEV_SH}" commit "${NAME}")"
@@ -172,7 +228,7 @@ fi
 
 echo "[smoke] rm -f removes running container"
 "${DEV_SH}" rm -f "${NAME}"
-if "${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fxq "${NAME}"; then
+if "${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fxq "${CONTAINER_NAME}"; then
   echo "[smoke] ERROR: container still exists after rm -f" >&2
   exit 1
 fi

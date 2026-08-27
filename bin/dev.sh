@@ -138,6 +138,23 @@ strip_container_prefix() {
   printf '%s' "$raw"
 }
 
+resolve_tmux_session_name() {
+  local container="$1"
+  local config_json="${2:-}"
+
+  local configured_session=""
+  if [[ -n "$config_json" ]]; then
+    configured_session="$(jq -r '."x-dev".tmux.session // empty' <<<"$config_json")"
+  fi
+
+  if [[ -n "$configured_session" ]]; then
+    printf '%s' "$configured_session"
+    return
+  fi
+
+  printf '%s' "main"
+}
+
 apply_container_prefix() {
   local raw="$1"
   if [[ -n "$DEVSH_PREFIX" && "$raw" == "$DEVSH_PREFIX"* ]]; then
@@ -598,14 +615,24 @@ workspace_source_for_container() {
   container_cmd inspect "$container" 2>/dev/null \
     | jq -r --arg legacy_dst "$WORKSPACE_MOUNT_PATH" '
       (
+        .[0].Config.WorkingDir as $working_dir
+        | if ($working_dir // "") != "" then
+            [ .[0].Mounts[]?
+              | select(.Type == "bind" and (.Source // "") != "" and (.Destination // "") == $working_dir)
+              | .Source
+            ][0]
+          else
+            null
+          end
+      ) // (
         [ .[0].Mounts[]?
-          | select(.Type == "bind" and (.Source // "") != "" and (.Destination // "") != "")
-          | select(.Source == .Destination)
+          | select((.Destination // "") == $legacy_dst and (.Source // "") != "")
           | .Source
         ][0]
       ) // (
         [ .[0].Mounts[]?
-          | select((.Destination // "") == $legacy_dst and (.Source // "") != "")
+          | select(.Type == "bind" and (.Source // "") != "" and (.Destination // "") != "")
+          | select(.Source == .Destination)
           | .Source
         ][0]
       ) // ""
@@ -619,14 +646,24 @@ workspace_container_path_for_container() {
   container_cmd inspect "$container" 2>/dev/null \
     | jq -r --arg legacy_dst "$WORKSPACE_MOUNT_PATH" '
       (
+        .[0].Config.WorkingDir as $working_dir
+        | if ($working_dir // "") != "" then
+            [ .[0].Mounts[]?
+              | select(.Type == "bind" and (.Source // "") != "" and (.Destination // "") == $working_dir)
+              | .Destination
+            ][0]
+          else
+            null
+          end
+      ) // (
         [ .[0].Mounts[]?
-          | select(.Type == "bind" and (.Source // "") != "" and (.Destination // "") != "")
-          | select(.Source == .Destination)
+          | select((.Destination // "") == $legacy_dst and (.Source // "") != "")
           | .Destination
         ][0]
       ) // (
         [ .[0].Mounts[]?
-          | select((.Destination // "") == $legacy_dst and (.Source // "") != "")
+          | select(.Type == "bind" and (.Source // "") != "" and (.Destination // "") != "")
+          | select(.Source == .Destination)
           | .Destination
         ][0]
       ) // ""
@@ -891,7 +928,6 @@ ensure_tmux_session_exists() {
 
   container_cmd exec "$container" tmux set-option -g default-shell /bin/bash
   container_cmd exec "$container" tmux set-option -g default-command 'exec /bin/bash'
-  container_cmd exec "$container" tmux set-environment -g PATH "$PATH"
 
   if [[ -n "$start_dir" ]]; then
     container_cmd exec "$container" tmux set-option -g default-path "$start_dir" >/dev/null 2>&1 || true
@@ -905,13 +941,36 @@ ensure_tmux_session_exists() {
       container_cmd exec "$container" tmux new-session -d -s "$session" 'exec /bin/bash'
     fi
   fi
+
+  # Sync PATH after the target session exists; never fail session startup on env sync.
+  sync_tmux_environment "$container" "$session" >/dev/null 2>&1 || true
 }
 
 sync_tmux_environment() {
   local container="$1"
-  container_cmd exec "$container" sh -c '
-    tmux set-environment -g PATH "$PATH"
-  '
+  local session="${2:-}"
+  container_cmd exec "$container" sh -lc '
+    session="$1"
+    path_value=""
+    pane_pid=""
+
+    if [ -n "$session" ]; then
+      pane_pid="$(tmux list-panes -t "$session" -F "#{pane_active} #{pane_pid}" 2>/dev/null | sed -n "s/^1 //p" | head -n1)"
+    fi
+
+    if [ -n "$pane_pid" ] && [ -r "/proc/$pane_pid/environ" ]; then
+      path_value="$(tr "\0" "\n" <"/proc/$pane_pid/environ" | sed -n "s/^PATH=//p" | head -n1)"
+    fi
+
+    if [ -z "$path_value" ]; then
+      path_value="$(printenv PATH)"
+    fi
+
+    tmux set-environment -g PATH "$path_value"
+    if [ -n "$session" ] && tmux has-session -t "$session" 2>/dev/null; then
+      tmux set-environment -t "$session" PATH "$path_value"
+    fi
+  ' sh "$session"
 }
 
 attach_tmux_session() {
@@ -950,7 +1009,7 @@ apply_tmux_layout() {
   local start_dir="${4:-}"
 
   local session
-  session="$(strip_container_prefix "$container")"
+  session="$(resolve_tmux_session_name "$container" "$config_json")"
 
   if [[ "$reset" == "true" ]]; then
     container_cmd exec "$container" bash -lc "tmux kill-session -t $(printf '%q' "$session") 2>/dev/null || true"
@@ -1432,6 +1491,18 @@ compose_connection_context() {
     '$cfg * $cli'
 }
 
+load_workspace_config_json_for_dir() {
+  local workspace_path="$1"
+  local catalog_path catalog_json project_json
+
+  catalog_path="$(catalog_path_for_service "$WORKSPACE_DEFAULT_CATALOG")"
+  [[ -f "$catalog_path" ]] || die "missing workspace catalog: $catalog_path"
+
+  catalog_json="$(load_catalog_json "$catalog_path")"
+  project_json="$(load_project_override_json_for_dir "$workspace_path")"
+  merge_catalog_with_project_overrides "$catalog_json" "$project_json" "$WORKSPACE_DEFAULT_CATALOG"
+}
+
 parse_run_flags() {
   local -n alias_ref="$1"
   local -n network_ref="$2"
@@ -1693,10 +1764,39 @@ handle_run_target() {
       return
     fi
 
+    local was_running="false"
+    if container_is_running "$existing_container"; then
+      was_running="true"
+    fi
+
     start_container_if_needed "$existing_container"
 
     if [[ ${#runtime_cmd[@]} -gt 0 ]]; then
       container_cmd exec "${exec_opts[@]}" -it "$existing_container" "${runtime_cmd[@]}"
+      return
+    fi
+
+    local existing_workspace_path
+    existing_workspace_path="$(workspace_source_for_container "$existing_container")"
+    if [[ -n "$existing_workspace_path" ]]; then
+      local workspace_config_json workspace_container_path session
+      if [[ -d "$existing_workspace_path" ]]; then
+        workspace_config_json="$(load_workspace_config_json_for_dir "$existing_workspace_path")"
+      else
+        workspace_config_json="$(load_catalog_json "$(catalog_path_for_service "$WORKSPACE_DEFAULT_CATALOG")")"
+      fi
+
+      workspace_container_path="$(workspace_container_path_for_container "$existing_container")"
+      [[ -n "$workspace_container_path" ]] || workspace_container_path="$existing_workspace_path"
+
+      session="$(resolve_tmux_session_name "$existing_container" "$workspace_config_json")"
+      if [[ "$was_running" == "false" ]] || ! container_cmd exec "$existing_container" tmux has-session -t "$session" >/dev/null 2>&1; then
+        apply_tmux_layout "$existing_container" "$workspace_config_json" "false" "$workspace_container_path"
+      else
+        ensure_tmux_session_exists "$existing_container" "$session" "$workspace_container_path"
+      fi
+
+      attach_tmux_session "$existing_container" "$session" "$workspace_container_path"
       return
     fi
 
@@ -1711,13 +1811,13 @@ handle_run_target() {
 
   local mode="image"
   local existing_workspace_path=""
-  if [[ -d "$target" ]]; then
-    mode="workspace"
-  elif [[ -n "$existing_container" && "$rebuild" == "true" ]]; then
+  if [[ -n "$existing_container" && "$rebuild" == "true" ]]; then
     existing_workspace_path="$(workspace_source_for_container "$existing_container")"
     if [[ -n "$existing_workspace_path" && -d "$existing_workspace_path" ]]; then
       mode="workspace"
     fi
+  elif [[ -d "$target" ]]; then
+    mode="workspace"
   fi
 
   local workspace_path=""
@@ -1947,7 +2047,7 @@ handle_run_target() {
     fi
 
     local session
-    session="$(strip_container_prefix "$final_name")"
+    session="$(resolve_tmux_session_name "$final_name" "$merged_json")"
 
     if [[ "$created_now" != "true" ]]; then
       local detected_workspace_container_path

@@ -252,6 +252,16 @@ Pane fields:
 
 If pane split options are used, `layout` is not auto-applied for that window.
 
+You can also choose the tmux session name used for layout creation and attach:
+
+```yaml
+x-dev:
+  tmux:
+    session: workspace
+```
+
+When omitted, `dev.sh` uses the `main` tmux session.
+
 ---
 
 ## Usage
