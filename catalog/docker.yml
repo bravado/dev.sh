@@ -1,0 +1,21 @@
+image: docker:28-dind
+
+#command:
+#  - dockerd
+#  - --host=tcp://0.0.0.0:2375
+
+privileged: true
+
+environment:
+  DOCKER_TLS_CERTDIR: ""
+
+volumes:
+  - dev.sh_dind:/var/lib/docker
+
+x-dev:
+  requires: []
+  environment:
+    DOCKER_HOST: tcp://{{name}}:2375
+    DOCKER_TLS_CERTDIR: ""
+  connection:
+    url: tcp://{{name}}:2375
