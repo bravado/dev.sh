@@ -5,10 +5,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV_SH="${ROOT_DIR}/bin/dev.sh"
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
 
-IMAGE="${1:-bravado-dev-node-test}"
+IMAGE="${1:-bravado-dev-mise-test}"
 NAME_RAW="${2:-smoke.dev}"
 ALIAS="${3:-smoke}"
-VOLUME_NAME="${4:-devsh_smoke_npm}"
+VOLUME_NAME="${4:-devsh_smoke_mise}"
 
 normalize_name() {
   local raw="$1"
@@ -71,9 +71,14 @@ trap cleanup EXIT
 mkdir -p "${GOOD_CFG_DIR}" "${BAD_CFG_DIR}" "${CMD_COLLISION_DIR}" "${SAME_PATH_BIND_DIR}"
 WORKSPACE_NAME="${WORKSPACE_PREFIX}$(normalize_name "$(basename "${GOOD_CFG_DIR}")")"
 
+cat > "${GOOD_CFG_DIR}/mise.toml" <<'EOF'
+[tools]
+node = "24"
+EOF
+
 cat > "${GOOD_CFG_DIR}/.dev.sh.yml" <<EOF
 volumes:
-  - ${VOLUME_NAME}:/home/app/.npm:chown
+  - ${VOLUME_NAME}:/home/app/.local/share/mise:chown
   - ${SAME_PATH_BIND_DIR}:${SAME_PATH_BIND_DIR}:ro
 x-dev:
   tmux:
@@ -95,11 +100,15 @@ echo "[smoke] verify normalized container name"
 test "$("${CONTAINER_ENGINE}" ps -a --format '{{.Names}}' | grep -Fx "${CONTAINER_NAME}")" = "${CONTAINER_NAME}"
 
 echo "[smoke] verify :chown applied on creation for named volume"
-owner="$("${CONTAINER_ENGINE}" exec "${CONTAINER_NAME}" sh -c 'stat -c "%U:%G" /home/app/.npm 2>/dev/null || stat -f "%Su:%Sg" /home/app/.npm')"
+owner="$("${CONTAINER_ENGINE}" exec "${CONTAINER_NAME}" sh -c 'stat -c "%U:%G" /home/app/.local/share/mise 2>/dev/null || stat -f "%Su:%Sg" /home/app/.local/share/mise')"
 if [[ "${owner}" != "app:app" ]]; then
-  echo "[smoke] ERROR: expected /home/app/.npm owner app:app, got ${owner}" >&2
+  echo "[smoke] ERROR: expected /home/app/.local/share/mise owner app:app, got ${owner}" >&2
   exit 1
 fi
+
+echo "[smoke] verify mise and project-local Node configuration"
+mise_version="$("${CONTAINER_ENGINE}" exec "${CONTAINER_NAME}" mise --version)"
+[[ -n "${mise_version}" ]] || { echo "[smoke] ERROR: mise is unavailable" >&2; exit 1; }
 
 echo "[smoke] verify bind-path :chown is rejected"
 set +e
@@ -119,7 +128,7 @@ echo "[smoke] workspace target applies DEVSH_PREFIX"
 set +e
 (
   cd "${GOOD_CFG_DIR}"
-  DEVSH_PREFIX="${WORKSPACE_PREFIX}" "${DEV_SH}" .
+  DEVSH_PREFIX="${WORKSPACE_PREFIX}" "${DEV_SH}" . --image "${IMAGE}"
 ) >/tmp/smoke_workspace_prefix.log 2>&1
 workspace_rc=$?
 set -e
@@ -133,6 +142,12 @@ if ! "${CONTAINER_ENGINE}" exec "${WORKSPACE_NAME}" tmux has-session -t smoke-wo
   cat /tmp/smoke_workspace_prefix.log >&2 || true
   exit 1
 fi
+node_version="$("${CONTAINER_ENGINE}" exec -w "${GOOD_CFG_DIR}" "${WORKSPACE_NAME}" node --version)"
+if [[ "${node_version}" != v24.* ]]; then
+  echo "[smoke] ERROR: expected project-local Node 24, got ${node_version}" >&2
+  exit 1
+fi
+"${CONTAINER_ENGINE}" exec -w "${GOOD_CFG_DIR}" "${WORKSPACE_NAME}" npm --version >/dev/null
 # workspace mode may fail in non-interactive runs after create/start while trying to attach tmux.
 if [[ "${workspace_rc}" -ne 0 ]] && ! grep -Eq 'input device is not a TTY|failed to attach tmux session' /tmp/smoke_workspace_prefix.log; then
   echo "[smoke] ERROR: unexpected failure while testing workspace DEVSH_PREFIX" >&2

@@ -15,6 +15,7 @@ DEV_LABEL_EXPOSED_ENV_KEY="dev.exposed_environment"
 DEFAULT_NETWORK="dev_default"
 PROJECT_OVERRIDE_FILE=".dev.sh.yml"
 WORKSPACE_DEFAULT_CATALOG="default"
+MISE_VOLUME_SPEC="${HOME%/}/.local/share/mise:/home/app/.local/share/mise"
 # Legacy destination kept for backward compatibility with older containers.
 WORKSPACE_MOUNT_PATH="/workspace"
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
@@ -921,6 +922,14 @@ start_container_if_needed() {
   fi
 }
 
+install_workspace_tools() {
+  local container="$1"
+  local workspace_path="$2"
+
+  [[ -n "$workspace_path" && -f "$workspace_path/mise.toml" ]] || return 0
+  container_cmd exec -w "$workspace_path" "$container" /usr/local/bin/mise install
+}
+
 ensure_tmux_session_exists() {
   local container="$1"
   local session="$2"
@@ -1503,6 +1512,24 @@ load_workspace_config_json_for_dir() {
   merge_catalog_with_project_overrides "$catalog_json" "$project_json" "$WORKSPACE_DEFAULT_CATALOG"
 }
 
+add_builtin_defaults_to_config() {
+  local config_json="$1"
+  local catalog_name="$2"
+
+  if [[ "$catalog_name" != "$WORKSPACE_DEFAULT_CATALOG" ]]; then
+    printf '%s\n' "$config_json"
+    return
+  fi
+
+  jq --arg mise_volume "$MISE_VOLUME_SPEC" '
+    if any((.volumes // [])[]?; ((split(":"))[1] // "") == "/home/app/.local/share/mise") then
+      .
+    else
+      .volumes = ((.volumes // []) + [$mise_volume])
+    end
+  ' <<<"$config_json"
+}
+
 parse_run_flags() {
   local -n alias_ref="$1"
   local -n network_ref="$2"
@@ -1771,13 +1798,17 @@ handle_run_target() {
 
     start_container_if_needed "$existing_container"
 
+    local existing_workspace_path
+    existing_workspace_path="$(workspace_source_for_container "$existing_container")"
+    if [[ -n "$existing_workspace_path" ]]; then
+      install_workspace_tools "$existing_container" "$existing_workspace_path"
+    fi
+
     if [[ ${#runtime_cmd[@]} -gt 0 ]]; then
       container_cmd exec "${exec_opts[@]}" -it "$existing_container" "${runtime_cmd[@]}"
       return
     fi
 
-    local existing_workspace_path
-    existing_workspace_path="$(workspace_source_for_container "$existing_container")"
     if [[ -n "$existing_workspace_path" ]]; then
       local workspace_config_json workspace_container_path session
       if [[ -d "$existing_workspace_path" ]]; then
@@ -1855,6 +1886,7 @@ handle_run_target() {
 
   local merged_json
   merged_json="$(merge_catalog_with_project_overrides "$catalog_json" "$project_json" "$catalog_name")"
+  merged_json="$(add_builtin_defaults_to_config "$merged_json" "$catalog_name")"
 
   local -a chown_paths=()
   collect_chown_paths_from_config "$merged_json" chown_paths
@@ -2029,6 +2061,10 @@ handle_run_target() {
   start_container_if_needed "$final_name"
   if [[ "$created_now" == "true" ]]; then
     apply_chown_paths_json "$final_name" "$chown_paths_json"
+  fi
+
+  if [[ "$mode" == "workspace" ]]; then
+    install_workspace_tools "$final_name" "$workspace_path"
   fi
 
   local connection_tpl

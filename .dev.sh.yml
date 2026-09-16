@@ -1,5 +1,4 @@
 volumes:
-  - dev.sh_npm:/home/app/.npm:chown
   - ${HOME}/.codex:/home/app/.codex
   - ${HOME}/.config/nvim:/home/app/.config/nvim
   - ${HOME}/.local/share/nvim:/home/app/.local/share/nvim

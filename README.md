@@ -69,27 +69,29 @@ Host dependencies:
 
 `tmux` is required inside the container image (not on the host).
 
-## NPM globals and cache persistence
+## Node.js and mise
 
-This image is configured to use:
-- `NPM_CONFIG_PREFIX=/home/app/.npm/global`
-- `NPM_CONFIG_CACHE=/home/app/.npm/cache`
-- `PATH` includes `/home/app/.npm/global/bin`
+The image includes mise, but does not bundle Node.js or define a global mise configuration. Projects select their Node version with a committed `mise.toml`:
 
-With this setup, global npm installs can run as non-root (`app` user), and both global packages and npm cache can be persisted by mounting:
+```toml
+[tools]
+node = "24"
+```
+
+The default project configuration bind-mounts the host user’s mise data directory so managed runtimes, shims, and cache persist across container recreation:
 
 ```yaml
 volumes:
-  - dev.sh_npm:/home/app/.npm
+  - ${HOME}/.local/share/mise:/home/app/.local/share/mise
 ```
 
-Example:
+From the project directory, mise makes the configured Node and npm available automatically:
 
 ```bash
 npm -g install @openai/codex
 ```
 
-After container recreation, packages installed under `/home/app/.npm/global` remain available via the shared `dev.sh_npm` volume.
+Different projects can select different Node versions while sharing the same host mise data directory. That directory stores installations and cache; project configuration determines which version is active. Existing packages from the former `dev.sh_npm` volume must be reinstalled under mise-managed Node.
 
 ---
 
@@ -139,7 +141,7 @@ image: bravado.cloud/php
 volumes:
   - /var/run/docker.sock:/var/run/docker.sock
   - ${HOME}/.ssh:/workspace/.ssh:ro
-  - dev.sh_npm:/home/app/.npm:chown
+  - ${HOME}/.local/share/mise:/home/app/.local/share/mise
 ```
 
 ### Add supplemental groups for the container user
