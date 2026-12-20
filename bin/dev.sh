@@ -40,6 +40,8 @@ resolve_script_path() {
 SCRIPT_PATH="$(resolve_script_path)"
 SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
 CATALOG_DIR="${SCRIPT_DIR}/../catalog"
+# shellcheck source=bin/herdr.sh
+source "${SCRIPT_DIR}/herdr.sh"
 
 log() { printf '%s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
@@ -862,7 +864,13 @@ print_info() {
 
   printf 'Container: %s\n' "$container"
   printf 'Image: %s\n' "$image"
-  printf 'Status: %s\n\n' "$status"
+  printf 'Status: %s\n' "$status"
+  local backend_label
+  backend_label="$(jq -r '.[0].Config.Labels["dev.terminal_backend"] // empty' <<<"$inspect")"
+  if [[ -n "$backend_label" ]]; then
+    printf 'Terminal backend: %s\n' "$backend_label"
+  fi
+  printf '\n'
 
   printf 'Ports:\n'
   local ports
@@ -1515,6 +1523,14 @@ load_workspace_config_json_for_dir() {
 add_builtin_defaults_to_config() {
   local config_json="$1"
   local catalog_name="$2"
+  local mode="${3:-image}"
+
+  # Do not implicitly share writable runtime executables between Herdr
+  # projects. Explicit user-configured mounts are still respected.
+  if [[ "$mode" == workspace && "$(workspace_terminal_backend "$config_json")" == herdr ]]; then
+    printf '%s\n' "$config_json"
+    return
+  fi
 
   if [[ "$catalog_name" != "$WORKSPACE_DEFAULT_CATALOG" ]]; then
     printf '%s\n' "$config_json"
@@ -1727,6 +1743,10 @@ build_create_command() {
   fi
 
   if [[ "$mode" == "workspace" ]]; then
+    local backend
+    backend="$(workspace_terminal_backend "$config_json")"
+    args+=(--label "dev.terminal_backend=$backend")
+    args+=("-e" "DEVSH_TERMINAL_BACKEND=$backend")
     args+=("-v" "${workspace_dir}:${workspace_dir}")
     args+=("-w" "$workspace_dir")
   fi
@@ -1774,6 +1794,9 @@ handle_run_target() {
     [[ -z "$explicit_image" ]] || die "--image is not supported when targeting an existing container"
     [[ "$cli_params_json" == "{}" ]] || die "--param flags are not supported when targeting an existing container"
 
+    local existing_backend
+    existing_backend="$(container_terminal_backend "$existing_container")"
+
     if [[ "$dry_run" == "true" ]]; then
       if ! container_is_running "$existing_container"; then
         print_shell_command "$CONTAINER_ENGINE" start "$existing_container"
@@ -1783,12 +1806,39 @@ handle_run_target() {
         return
       fi
 
+      case "$existing_backend" in
+        herdr) print_herdr_plan "$existing_container"; return ;;
+        none) return ;;
+      esac
+
       local default_cmd_label
       default_cmd_label="$(container_cmd inspect -f "{{ index .Config.Labels \"$DEV_LABEL_DEFAULT_COMMAND_KEY\" }}" "$existing_container" 2>/dev/null || true)"
       if [[ -n "$default_cmd_label" ]] && print_exec_in_container_from_command_json "$existing_container" "$default_cmd_label"; then
         return
       fi
       return
+    fi
+
+    local existing_workspace_path workspace_config_json
+    existing_workspace_path="$(workspace_source_for_container "$existing_container")"
+    if [[ -n "$existing_workspace_path" && -d "$existing_workspace_path" && ${#runtime_cmd[@]} -eq 0 ]]; then
+      workspace_config_json="$(load_workspace_config_json_for_dir "$existing_workspace_path")"
+      local configured_backend
+      configured_backend="$(workspace_terminal_backend "$workspace_config_json")"
+      [[ "$existing_backend" == "$configured_backend" ]] ||
+        die "terminal backend changed for '$existing_container'; use --rebuild"
+      validate_workspace_terminal_config "$existing_backend" "$workspace_config_json" false
+    elif [[ -n "$existing_workspace_path" && ${#runtime_cmd[@]} -eq 0 ]]; then
+      workspace_config_json="$(load_catalog_json "$(catalog_path_for_service "$WORKSPACE_DEFAULT_CATALOG")")"
+      # A missing project directory cannot supply terminal seed commands.
+      if [[ "$existing_backend" == herdr ]]; then
+        workspace_config_json='{"x-dev":{"herdr":{"terminals":[]}}}'
+      fi
+    fi
+    if [[ "$existing_backend" == herdr && ${#runtime_cmd[@]} -eq 0 ]]; then
+      [[ -n "$existing_workspace_path" ]] ||
+        die "cannot locate the workspace mount for '$existing_container'"
+      require_herdr
     fi
 
     local was_running="false"
@@ -1798,8 +1848,6 @@ handle_run_target() {
 
     start_container_if_needed "$existing_container"
 
-    local existing_workspace_path
-    existing_workspace_path="$(workspace_source_for_container "$existing_container")"
     if [[ -n "$existing_workspace_path" ]]; then
       install_workspace_tools "$existing_container" "$existing_workspace_path"
     fi
@@ -1810,15 +1858,14 @@ handle_run_target() {
     fi
 
     if [[ -n "$existing_workspace_path" ]]; then
-      local workspace_config_json workspace_container_path session
-      if [[ -d "$existing_workspace_path" ]]; then
-        workspace_config_json="$(load_workspace_config_json_for_dir "$existing_workspace_path")"
-      else
-        workspace_config_json="$(load_catalog_json "$(catalog_path_for_service "$WORKSPACE_DEFAULT_CATALOG")")"
-      fi
-
+      local workspace_container_path session
       workspace_container_path="$(workspace_container_path_for_container "$existing_container")"
       [[ -n "$workspace_container_path" ]] || workspace_container_path="$existing_workspace_path"
+
+      case "$existing_backend" in
+        herdr) open_herdr_workspace "$existing_container" "$workspace_config_json" "$workspace_container_path"; return ;;
+        none) log "$existing_container"; return ;;
+      esac
 
       session="$(resolve_tmux_session_name "$existing_container" "$workspace_config_json")"
       if [[ "$was_running" == "false" ]] || ! container_cmd exec "$existing_container" tmux has-session -t "$session" >/dev/null 2>&1; then
@@ -1831,6 +1878,10 @@ handle_run_target() {
       return
     fi
 
+    if [[ "$existing_backend" == none ]]; then
+      log "$existing_container"
+      return
+    fi
     local default_cmd_label
     default_cmd_label="$(container_cmd inspect -f "{{ index .Config.Labels \"$DEV_LABEL_DEFAULT_COMMAND_KEY\" }}" "$existing_container" 2>/dev/null || true)"
     if [[ -n "$default_cmd_label" ]] && exec_in_container_from_command_json "$existing_container" "$default_cmd_label"; then
@@ -1846,6 +1897,8 @@ handle_run_target() {
     existing_workspace_path="$(workspace_source_for_container "$existing_container")"
     if [[ -n "$existing_workspace_path" && -d "$existing_workspace_path" ]]; then
       mode="workspace"
+    elif [[ "$(container_terminal_backend "$existing_container")" == herdr ]]; then
+      die "cannot rebuild Herdr workspace '$existing_container' without its project directory"
     fi
   elif [[ -d "$target" ]]; then
     mode="workspace"
@@ -1886,7 +1939,12 @@ handle_run_target() {
 
   local merged_json
   merged_json="$(merge_catalog_with_project_overrides "$catalog_json" "$project_json" "$catalog_name")"
-  merged_json="$(add_builtin_defaults_to_config "$merged_json" "$catalog_name")"
+  local backend="tmux"
+  if [[ "$mode" == workspace ]]; then
+    backend="$(workspace_terminal_backend "$merged_json")"
+    validate_workspace_terminal_config "$backend" "$merged_json" "$tmux_reset"
+  fi
+  merged_json="$(add_builtin_defaults_to_config "$merged_json" "$catalog_name" "$mode")"
 
   local -a chown_paths=()
   collect_chown_paths_from_config "$merged_json" chown_paths
@@ -2024,7 +2082,26 @@ handle_run_target() {
 
   if [[ "$dry_run" == "true" ]]; then
     build_create_command "$mode" "$final_name" "$final_image" "$catalog_name" "$final_tag" "$aliases_csv" "$network" "$merged_json" "$cli_params_json" "$workspace_path" "true"
+    if [[ "$backend" == herdr && ${#runtime_cmd[@]} -eq 0 ]]; then
+      print_herdr_plan "$final_name"
+    fi
     return
+  fi
+
+  if [[ "$mode" == workspace && "$backend" == herdr && ${#runtime_cmd[@]} -eq 0 ]]; then
+    require_herdr
+  fi
+  if [[ "$mode" == workspace ]] && container_exists "$final_name"; then
+    container_is_managed "$final_name" || die "container name conflict: '$final_name' exists and is not managed"
+    local stored_backend
+    stored_backend="$(container_terminal_backend "$final_name")"
+    if [[ "$stored_backend" == herdr || "$backend" == herdr ]]; then
+      [[ "$(workspace_source_for_container "$final_name")" == "$workspace_path" ]] ||
+        die "container '$final_name' belongs to another workspace; use --name"
+    fi
+    if [[ "$rebuild" != true && "$stored_backend" != "$backend" ]]; then
+      die "terminal backend changed for '$final_name'; use --rebuild"
+    fi
   fi
 
   ensure_required_containers_started "$merged_json"
@@ -2033,12 +2110,14 @@ handle_run_target() {
   if container_exists "$final_name"; then
     container_is_managed "$final_name" || die "container name conflict: '$final_name' exists and is not managed"
     if [[ "$rebuild" == "true" ]]; then
+      forget_herdr_workspace "$final_name"
       container_cmd rm -f "$final_name" >/dev/null
       created_now="true"
     fi
   fi
 
   if [[ "$rebuild" == "true" && -n "$legacy_existing_container" ]] && container_exists "$legacy_existing_container"; then
+    forget_herdr_workspace "$legacy_existing_container"
     container_cmd rm -f "$legacy_existing_container" >/dev/null
     created_now="true"
   fi
@@ -2082,9 +2161,6 @@ handle_run_target() {
       return
     fi
 
-    local session
-    session="$(resolve_tmux_session_name "$final_name" "$merged_json")"
-
     if [[ "$created_now" != "true" ]]; then
       local detected_workspace_container_path
       detected_workspace_container_path="$(workspace_container_path_for_container "$final_name")"
@@ -2093,6 +2169,13 @@ handle_run_target() {
       fi
     fi
 
+    case "$backend" in
+      herdr) open_herdr_workspace "$final_name" "$merged_json" "$workspace_container_path"; return ;;
+      none) log "$final_name"; return ;;
+    esac
+
+    local session
+    session="$(resolve_tmux_session_name "$final_name" "$merged_json")"
     if [[ "$created_now" == "true" || "$tmux_reset" == "true" ]]; then
       apply_tmux_layout "$final_name" "$merged_json" "$tmux_reset" "$workspace_container_path"
     else
@@ -2151,6 +2234,7 @@ cmd_stop() {
   if container_is_running "$c"; then
     container_cmd stop "$c" >/dev/null
   fi
+  forget_herdr_workspace "$c"
 }
 
 cmd_rm() {
@@ -2171,11 +2255,13 @@ cmd_rm() {
   fi
   if container_is_running "$c"; then
     if [[ "$force" == "true" ]]; then
+      forget_herdr_workspace "$c"
       container_cmd rm -f "$c" >/dev/null
       return
     fi
     die "container '$c' is running; use 'dev.sh rm -f $1' to force removal"
   fi
+  forget_herdr_workspace "$c"
   container_cmd rm "$c" >/dev/null
 }
 

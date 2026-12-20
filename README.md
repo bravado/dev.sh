@@ -8,8 +8,8 @@ container.
 The important idea is that containers are persistent:
 
 1. The first invocation creates and starts a managed container.
-2. Later invocations reuse that container and preserve its filesystem and tmux
-   session.
+2. Later invocations reuse that container and preserve its filesystem and
+   running terminal sessions.
 3. Changes to mounts, ports, environment variables, or other creation settings
    require `--rebuild`.
 
@@ -25,7 +25,8 @@ On the host:
 - `jq`
 - either mikefarah/yq v4+ or python-yq
 
-Workspace images must also contain `bash` and `tmux`. The default
+Workspace images must contain `bash`. The default tmux backend also requires
+`tmux`. The default
 `bravado/dev.sh:master` image includes both, along with common development tools
 and [mise](https://mise.jdx.dev/).
 
@@ -170,6 +171,126 @@ ignores `.dev.sh.yml`.
 The default catalog also receives a persistent mise mount at
 `/home/app/.local/share/mise` unless configuration already mounts that
 destination.
+
+## Optional Herdr Core terminal backend
+
+[Herdr Core](https://github.com/herdrdev/herdr-core) (`hc`) can manage multiple
+persistent terminals and coding agents in each project container instead of
+tmux. The host core discovers the remote terminals; each container core owns
+its own programs, terminal history and files.
+
+Install a current Herdr Core on the **host**, as the user who runs dev.sh,
+following the [upstream installation instructions](https://github.com/herdrdev/herdr-core#install).
+Use an image built from this revision (or a custom image that does not start
+tmux when Herdr is selected):
+
+```bash
+make build DOCKER_TAG=bravado/dev.sh:herdr-test
+```
+
+Then configure a project:
+
+```yaml
+image: bravado/dev.sh:herdr-test
+
+x-dev:
+  terminal:
+    backend: herdr
+  herdr:
+    terminals:
+      - name: backend
+        cmd: codex
+      - name: frontend
+        cmd: codex
+      - name: review
+        cmd: claude
+      - name: shell
+        cmd: bash
+```
+
+The agent programs must already be installed in the workspace, for example by
+the image or project mise configuration. Herdr does not install them.
+Set a unique lowercase name (1–32 letters, digits, hyphens or underscores,
+not a terminal ID such as `t7`) for each terminal. Commands are shell strings
+run with `/bin/bash -lc` in the project directory, not on the host.
+Omit `terminals` for a single shell or set `terminals: []` to only register
+the workspace without starting any programs.
+
+```bash
+dev.sh . --dry-run
+dev.sh .                # first creation
+dev.sh . --rebuild      # use instead when migrating an existing workspace
+hc machine ls
+hc ls
+```
+
+The normal workspace invocation starts the container, installs mise tools if
+configured, registers it via Herdr's [custom transport](https://github.com/herdrdev/herdr-core/blob/master/docs/machines.md#use-another-way-in),
+starts missing named terminals, and attaches the first configured terminal
+when run from an interactive TTY. Without a TTY it returns after registration.
+Detach from hc with Ctrl+\; the programs remain in the container.
+By default, opening again recreates any *missing or finished* configured
+terminal, leaving live named terminals and additional app-created terminals
+alone. The CLI prints the actual machine name: use it in
+`hc attach <machine>/<terminal>` or `hc run --bg --on <machine> --cwd <project-path> codex`.
+
+dev.sh uses `hc machine add --install` to let Herdr install a compatible
+remote binary in the container user's home when necessary. The image may
+also supply `herdr-core` on PATH. Registration uses the full container ID
+and a non-PTY `docker exec -i ... sh -c` or Podman equivalent. No container
+SSH daemon, exposed management port, host Herdr socket, or host Docker
+socket is needed. Make sure the host core and dev.sh use the same local
+engine/context and account; the core executes the transport command with
+its own environment. A writable container home, sh and Bash are required.
+
+`dev.sh <name-or-alias>` reopens the registered workspace. `dev.sh stop`,
+`rm` and `--rebuild` forget the matching host registration as appropriate.
+Stopping a container ends its processes; recreating a container loses its
+writable-layer changes and gives it a new Herdr registration. Detaching or
+restarting just Herdr Core is different from stopping the container.
+If hc is unavailable during cleanup, remove the stale entry manually with
+`hc machine rm <machine>`. Containers stopped/removed outside dev.sh may
+also leave an offline registration.
+
+`dev.sh . -- <command>` still runs a normal container exec; it does not
+register or launch Herdr terminals. `--tmux-reset` is only valid with tmux.
+The backend is recorded at container creation; switch it using `--rebuild`.
+The default `tmux` backend preserves existing behavior. `none` skips both
+terminal backends and prints the workspace name (use `-- bash` for a shell).
+
+The original `herdr` TUI has its own sessions; this integration uses the
+newer **Herdr Core** and its clients. The host core aggregates remote
+machines; Android visibility through a host core over SSH has not yet been
+validated. Test that separately before relying on mobile management.
+
+### Project isolation
+
+The Herdr backend uses the existing dev.sh container boundary, not a new
+security sandbox. It does not add the usual implicit shared host mise mount:
+runtime installs stay in the container unless you explicitly configure a
+dedicated project volume. Explicit project configuration is still honored.
+Review inherited `.dev.sh.yml` overrides carefully: do not mount host
+Docker/Podman or Herdr sockets, a shared home, other workspaces, broad host
+paths, shared writable runtime stores or unrestricted credentials when
+running agents that must be isolated. Avoid privileged mode and unnecessary
+capabilities/devices. Use separate networks (e.g. `--network project-a`)
+when projects should not share network services. The existing default
+`dev_default` network is shared, and the repository's own example config
+mounts the host Docker socket: it is **not** an isolated agent profile.
+Keep each container's Herdr state private, and never expose a core's raw
+socket to untrusted clients.
+
+### Test the integration
+
+```bash
+make test-herdr                       # mock engine and hc, real dev.sh CLI
+scripts/smoke-herdr.sh bravado/dev.sh:herdr-test  # real host acceptance
+```
+
+The smoke test uses a scratch host core and two temporary project containers
+and networks. It checks multiple terminals, filesystem separation, remote
+execution, idempotent re-entry, stop/restart, rebuild and registration cleanup.
+It requires the actual Herdr Core and a running Docker or Podman engine.
 
 ## Use mise for project runtimes
 
@@ -379,6 +500,8 @@ Top-level keys mostly map to container creation options:
 | `connection.url` | Template shown by `dev.sh info`. |
 | `user.additional_groups` | Supplemental group names or GIDs. |
 | `user.auto_group_from_docker_sock` | Automatically add the mounted Docker socket's GID; defaults to `true`. |
+| `terminal.backend` | Workspace terminal backend: `tmux` (default), `herdr`, or `none`. |
+| `herdr.terminals` | Named Herdr Core terminals and shell commands (Herdr backend only). |
 | `tmux.session` | Session name; defaults to `main`. |
 | `tmux.windows` | Workspace window and pane layout. |
 
