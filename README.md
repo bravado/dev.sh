@@ -13,8 +13,131 @@ The important idea is that containers are persistent:
 3. Changes to mounts, ports, environment variables, or other creation settings
    require `--rebuild`.
 
-Managed containers use the `devsh_` name prefix by default and join the
-`dev_default` network, so they can reach one another by name or alias.
+Managed containers use the `devsh_` name prefix by default. Ordinary
+workspaces and services join the `dev_default` network, so they can reach
+one another by name or alias.
+
+## Optional T3 Code workspace backend (experimental)
+
+Use [T3 Code](https://github.com/pingdotgg/t3code) instead of tmux when you
+want the web/desktop/mobile agent interface. Each project runs its **own**
+T3 server in its dev.sh container, with its own environment identity,
+project, agent threads, local state and credentials. T3 talks HTTP/WebSocket
+rather than SSH; no SSH daemon, host T3 server, Docker socket, or tmux
+session is required. The T3 app can connect to multiple environments. It
+does not manage Docker lifecycle: use dev.sh for that.
+
+Build the optional image (Linux amd64/arm64, pinned T3 Code v0.1.17;
+the two release archive digests are verified during the build):
+
+```bash
+make build-t3
+```
+
+In a separate project directory, add this to `.dev.sh.yml`:
+
+```yaml
+image: bravado/dev.sh:t3
+x-dev:
+  terminal_backend: t3
+  t3:
+    connection: connect
+```
+
+Then run:
+
+```bash
+dev.sh .
+dev.sh t3 ls
+dev.sh t3 connect my-project
+dev.sh stop my-project
+dev.sh my-project
+dev.sh t3 connect-status my-project
+```
+
+Replace `my-project` with the folder name or a configured name/alias.
+The first command starts the T3 server and auto-registers the mounted
+project. The `connect` command runs the upstream headless link flow:
+follow its sign-in and tunnel installation prompts, then restart the
+workspace so the server can provision the managed connection. Sign into
+the T3 mobile app with the same T3 Connect account; the linked project
+environments should become available individually. T3 Connect requires
+Internet access, an account and sufficient environment slots under the
+current plan. The connect-only mode publishes **no host port**. Neither
+sign-in nor tunnel creation is performed by dev.sh on your behalf.
+Use `dev.sh t3 unlink my-project` to disable the managed link.
+
+### Direct access instead of T3 Connect
+
+Set `connection: direct` (the default) and optionally
+`host_port: 37730` under `x-dev.t3`. By default the container engine
+assigns a host port; use a stable port when configuring an external
+HTTPS proxy. The internal server listens on port 3773, published only on
+`127.0.0.1` on the host. Check the assigned URL with
+`dev.sh t3 status my-project`. Pair a local browser:
+
+```bash
+dev.sh t3 pair my-project
+```
+
+The command prints a five-minute, one-time pairing credential. Treat
+the URL and token as secrets. Startup does not print or save them in
+container stdout logs. For native mobile pairing without T3 Connect,
+first configure an HTTPS reverse proxy on the **host**, reachable by
+your phone (for example, Tailscale Serve, with a distinct HTTPS port per
+project):
+
+```bash
+tailscale serve --bg --https=8443 http://127.0.0.1:37730
+dev.sh t3 pair my-project https://YOUR-HOST.YOUR-TAILNET.ts.net:8443
+```
+
+The pair command checks that the HTTPS endpoint identifies the same
+environment before issuing a credential. In the mobile app add an
+environment using that endpoint and the pairing credential. Keep access
+private, pass WebSockets through the proxy, and do not publish unencrypted
+T3 ports to the LAN or Internet.
+
+### Lifecycle and sandbox boundaries
+
+- `dev.sh .` starts or reuses the backend without attaching a terminal;
+  `dev.sh my-project` reopens by name, and `dev.sh . -- bash` still runs
+  an explicit shell command. T3 supports multiple agent threads inside
+  the environment; tmux windows are not translated to threads.
+- `dev.sh stop` stops running agents and the T3 server. Reopen through
+  dev.sh to restart the server. Starting the container directly through
+  Docker does not start T3 automatically.
+- `--rebuild` is needed to change backend or connection settings.
+  A dedicated named volume preserves T3 history and identity through
+  stop, rebuild, or removal/recreation with the same canonical project
+  path, container name and host UID. `dev.sh info` prints its name.
+  The container's writable layer (including provider CLIs and sign-in
+  state outside the T3 volume) is not preserved across rebuild.
+  For a permanent reset, stop/unlink/remove the workspace and explicitly
+  remove its displayed volume using the container engine. Do not copy
+  the state volume between projects. The dedicated network is retained
+  on removal like other dev.sh networks; remove it explicitly if unused.
+- T3 uses a separate bridge network and does not implicitly share host
+  mise data. Use `--network dev_default` (or another named network)
+  explicitly if the project needs shared dev services. Explicit
+  project/inherited mounts, env vars (except T3 runtime settings), capabilities and services retain
+  existing semantics. Privileged T3 configs, common host engine socket
+  mounts and conflicting T3 state mounts/ports are rejected. **This is
+  ordinary container isolation, not a hardened security sandbox.**
+  In particular, do not inherit broad home/credential mounts, shared
+  volumes, devices or excessive capabilities. The repo's own
+  `.dev.sh.yml` is not an isolated example.
+- Install/authenticate agent provider CLIs inside each project container
+  via mise or a custom image. This feature does not install providers
+  or share host credentials automatically.
+- Use a non-root host user. The image/CLI must be built for the selected
+  container engine's existing UID/GID and workspace mount conventions.
+  The default tmux backend and ordinary service targets remain available.
+
+`make test-t3` exercises the CLI with a recorded fake engine; run
+`scripts/smoke-t3.sh` after building the image for actual container and
+server acceptance. Connect account linking and Android pairing require
+manual acceptance with your own account and phone.
 
 ## Requirements
 
