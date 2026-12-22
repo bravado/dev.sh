@@ -61,6 +61,7 @@ RUN apt-get update && \
       tmux \
       trash-cli \
       unzip \
+      util-linux \
       vim \
       wget \
       xz-utils \
@@ -84,6 +85,25 @@ RUN mkdir -p /etc/apt/keyrings && \
       docker-compose-plugin && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
+
+# Optional, pinned T3 Code CLI (no SSH daemon or host service).
+ARG WITH_T3=false
+RUN set -eu; if [ "$WITH_T3" = true ]; then \
+      case "$(dpkg --print-architecture)" in \
+        amd64) arch=x64; digest=bf4f5fb427ccc44d980f67884252febc8f34f5902ac07734c1cac2b2b33f332e ;; \
+        arm64) arch=arm64; digest=16e3f22dcad0a3263d8c8908961ab085a7ccdfcbc69abd9400f262a7def0f931 ;; \
+        *) echo "T3 supports amd64 and arm64" >&2; exit 1 ;; \
+      esac; \
+      curl -fsSL "https://github.com/pingdotgg/t3code/releases/download/v0.1.17/t3-0.1.17-linux-${arch}.tar.gz" -o /tmp/t3.tar.gz; \
+      printf '%s  /tmp/t3.tar.gz\n' "$digest" | sha256sum -c -; \
+      mkdir -p /opt/t3code /home/app/.t3-devsh; \
+      tar -xzf /tmp/t3.tar.gz --strip-components=1 -C /opt/t3code; \
+      rm /tmp/t3.tar.gz; \
+      printf '#!/bin/sh\nexec /opt/t3code/t3 "$@"\n' >/usr/local/bin/t3; \
+      chmod 755 /usr/local/bin/t3; \
+      chmod 700 /home/app/.t3-devsh; \
+      /usr/local/bin/t3 --version; \
+    fi
 
 WORKDIR /home/app
 

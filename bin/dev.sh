@@ -40,6 +40,8 @@ resolve_script_path() {
 SCRIPT_PATH="$(resolve_script_path)"
 SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
 CATALOG_DIR="${SCRIPT_DIR}/../catalog"
+# shellcheck source=t3.sh
+source "${SCRIPT_DIR}/t3.sh"
 
 log() { printf '%s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
@@ -862,7 +864,12 @@ print_info() {
 
   printf 'Container: %s\n' "$container"
   printf 'Image: %s\n' "$image"
-  printf 'Status: %s\n\n' "$status"
+  printf 'Status: %s\n' "$status"
+  if [[ "$(jq -r '.[0].Config.Labels["dev.terminal_backend"] // "tmux"' <<<"$inspect")" == t3 ]]; then
+    printf 'Terminal backend: T3 (%s)\n' "$(jq -r '.[0].Config.Labels["dev.t3.connection"]' <<<"$inspect")"
+    printf 'State volume: %s\n' "$(jq -r '.[0].Config.Labels["dev.t3.volume"]' <<<"$inspect")"
+  fi
+  printf '\n'
 
   printf 'Ports:\n'
   local ports
@@ -872,7 +879,7 @@ print_info() {
     | if .value == null then
         "  \(.key) -> unpublished"
       else
-        .value[] | "  \(.key | split("/")[0]) -> \(.HostIp):\(.HostPort)"
+        .key as $key | .value[] | "  \($key | split("/")[0]) -> \(.HostIp):\(.HostPort)"
       end
   ' <<<"$inspect")"
 
@@ -1521,6 +1528,11 @@ add_builtin_defaults_to_config() {
     return
   fi
 
+  if [[ "$(workspace_backend "$config_json")" == t3 ]]; then
+    printf '%s\n' "$config_json"
+    return
+  fi
+
   jq --arg mise_volume "$MISE_VOLUME_SPEC" '
     if any((.volumes // [])[]?; ((split(":"))[1] // "") == "/home/app/.local/share/mise") then
       .
@@ -1541,8 +1553,10 @@ parse_run_flags() {
   local -n image_ref="$8"
   local -n exec_opts_ref="$9"
   local -n cmd_ref="${10}"
-  shift 10
+  local -n network_explicit_ref="${11}"
+  shift 11
 
+  network_explicit_ref=false
   alias_ref=""
   network_ref="$DEFAULT_NETWORK"
   name_ref=""
@@ -1564,6 +1578,7 @@ parse_run_flags() {
       --network)
         [[ $# -ge 2 ]] || die "--network requires a value"
         network_ref="$2"
+        network_explicit_ref=true
         shift 2
         ;;
       --name)
@@ -1729,6 +1744,20 @@ build_create_command() {
   if [[ "$mode" == "workspace" ]]; then
     args+=("-v" "${workspace_dir}:${workspace_dir}")
     args+=("-w" "$workspace_dir")
+    if [[ "$(workspace_backend "$config_json")" == t3 ]]; then
+      local t3_volume t3_mode t3_publish
+      t3_volume="$(t3_volume_name "$workspace_dir" "$container_name")"
+      t3_mode="$(t3_connection "$config_json")"
+      t3_publish="$(t3_host_port_config "$config_json")"
+      args+=(--label "$T3_LABEL_BACKEND=t3" --label "$T3_LABEL_VOLUME=$t3_volume"
+             --label "$T3_LABEL_CONNECTION=$t3_mode" --label "$T3_LABEL_PORT=$t3_publish"
+             -e DEVSH_TERMINAL_BACKEND=t3 -e "T3CODE_HOME=$T3_HOME"
+             -v "$t3_volume:$T3_HOME")
+      if [[ "$t3_mode" == direct ]]; then
+        [[ "$t3_publish" != 0 ]] || t3_publish=""
+        args+=(-p "127.0.0.1:$t3_publish:$T3_PORT")
+      fi
+    fi
   fi
 
   args+=("$final_image")
@@ -1758,13 +1787,16 @@ handle_run_target() {
   local target="$1"
   shift
 
-  local alias_name network custom_name tmux_reset rebuild dry_run cli_params_json explicit_image
+  local alias_name network custom_name tmux_reset rebuild dry_run cli_params_json explicit_image network_explicit
   local -a exec_opts
   local -a runtime_cmd
-  parse_run_flags alias_name network custom_name tmux_reset rebuild dry_run cli_params_json explicit_image exec_opts runtime_cmd "$@"
+  parse_run_flags alias_name network custom_name tmux_reset rebuild dry_run cli_params_json explicit_image exec_opts runtime_cmd network_explicit "$@"
 
   local existing_container
-  existing_container="$(maybe_resolve_container_identifier "$target" 2>/dev/null || true)"
+  existing_container=""
+  if [[ ! -d "$target" ]]; then
+    existing_container="$(maybe_resolve_container_identifier "$target" 2>/dev/null || true)"
+  fi
 
   if [[ "$rebuild" != "true" && -n "$existing_container" ]]; then
     [[ -z "$alias_name" ]] || die "--alias is not supported when targeting an existing container"
@@ -1775,6 +1807,10 @@ handle_run_target() {
     [[ "$cli_params_json" == "{}" ]] || die "--param flags are not supported when targeting an existing container"
 
     if [[ "$dry_run" == "true" ]]; then
+      if [[ ${#runtime_cmd[@]} -eq 0 && "$(container_backend "$existing_container")" == t3 ]]; then
+        log "Start/reuse T3 in $existing_container"
+        return
+      fi
       if ! container_is_running "$existing_container"; then
         print_shell_command "$CONTAINER_ENGINE" start "$existing_container"
       fi
@@ -1806,6 +1842,12 @@ handle_run_target() {
 
     if [[ ${#runtime_cmd[@]} -gt 0 ]]; then
       container_cmd exec "${exec_opts[@]}" -it "$existing_container" "${runtime_cmd[@]}"
+      return
+    fi
+
+    if [[ "$(container_backend "$existing_container")" == t3 ]]; then
+      [[ -n "$existing_workspace_path" ]] || die "T3 workspace mount not found"
+      t3_start_workspace "$existing_container" "$(workspace_container_path_for_container "$existing_container")"
       return
     fi
 
@@ -1854,9 +1896,9 @@ handle_run_target() {
   local workspace_path=""
   if [[ "$mode" == "workspace" ]]; then
     if [[ -n "$existing_workspace_path" ]]; then
-      workspace_path="$(cd "$existing_workspace_path" && pwd)"
+      workspace_path="$(cd "$existing_workspace_path" && pwd -P)"
     else
-      workspace_path="$(cd "$target" && pwd)"
+      workspace_path="$(cd "$target" && pwd -P)"
     fi
 
     if [[ -z "$existing_container" && "$rebuild" == "true" && -z "$custom_name" ]]; then
@@ -1886,6 +1928,17 @@ handle_run_target() {
 
   local merged_json
   merged_json="$(merge_catalog_with_project_overrides "$catalog_json" "$project_json" "$catalog_name")"
+  local backend=tmux
+  if [[ "$mode" == workspace ]]; then
+    backend="$(workspace_backend "$merged_json")"
+    if [[ "$backend" == t3 ]]; then
+      [[ "$tmux_reset" == false ]] || die "--tmux-reset is only supported for tmux workspaces"
+      t3_validate_config "$merged_json" "$workspace_path"
+    fi
+  else
+    # A project's terminal selection must not affect service/image targets.
+    merged_json="$(jq -c 'del(."x-dev".terminal_backend, ."x-dev".t3)' <<<"$merged_json")"
+  fi
   merged_json="$(add_builtin_defaults_to_config "$merged_json" "$catalog_name")"
 
   local -a chown_paths=()
@@ -1956,13 +2009,24 @@ handle_run_target() {
   fi
 
   if [[ "$rebuild" == "true" && -n "$existing_container" ]]; then
-    if [[ "$network" == "$DEFAULT_NETWORK" ]]; then
+    if [[ "$network_explicit" == false || ( "$backend" != t3 && "$network" == "$DEFAULT_NETWORK" ) ]]; then
       local existing_network
       existing_network="$(get_container_networks "$existing_container" | head -n1 || true)"
       if [[ -n "$existing_network" ]]; then
         network="$existing_network"
       fi
     fi
+  fi
+
+  if [[ "$backend" == t3 ]]; then
+    if [[ "$network_explicit" == false && "$network" == "$DEFAULT_NETWORK" ]]; then
+      network="$(t3_volume_name "$workspace_path" "$final_name")_net"
+    fi
+    case "$network" in
+      host|container:*|ns:*|none|bridge|slirp4netns*|pasta*)
+        die "T3 requires a named bridge network"
+        ;;
+    esac
   fi
 
   local created_now="false"
@@ -2019,6 +2083,19 @@ handle_run_target() {
         current_aliases+=("$auto_target_alias")
         aliases_csv="$(array_to_aliases_csv "${current_aliases[@]}")"
       fi
+    fi
+  fi
+
+  if [[ -n "$legacy_existing_container" ]]; then
+    t3_assert_workspace "$legacy_existing_container" "$workspace_path" "$backend" "$rebuild"
+  fi
+  if container_exists "$final_name"; then
+    container_is_managed "$final_name" || die "container name conflict: '$final_name' exists and is not managed"
+    t3_assert_workspace "$final_name" "$workspace_path" "$backend" "$rebuild"
+    if [[ "$backend" == t3 && "$rebuild" != true ]]; then
+      [[ "$(t3_container_connection "$final_name")" == "$(t3_connection "$merged_json")" &&
+         "$(container_cmd inspect "$final_name" | jq -r '.[0].Config.Labels["dev.t3.host_port"]')" == "$(t3_host_port_config "$merged_json")" ]] ||
+        die "T3 connection settings changed; use --rebuild"
     fi
   fi
 
@@ -2079,6 +2156,11 @@ handle_run_target() {
 
     if [[ ${#runtime_cmd[@]} -gt 0 ]]; then
       container_cmd exec "${exec_opts[@]}" -it "$final_name" "${runtime_cmd[@]}"
+      return
+    fi
+
+    if [[ "$backend" == t3 ]]; then
+      t3_start_workspace "$final_name" "$workspace_container_path"
       return
     fi
 
@@ -2255,6 +2337,11 @@ Usage:
   dev.sh rm [-f|--force] <name|alias|folder>
   dev.sh commit <name|alias> [tag]
 
+  dev.sh t3 ls
+  dev.sh t3 status <name|alias>
+  dev.sh t3 pair <name|alias> [https-url]
+  dev.sh t3 <connect|connect-status|unlink> <name|alias>
+
   dev.sh alias add <container> <alias>
   dev.sh alias rm <alias>
 EOF
@@ -2263,7 +2350,7 @@ EOF
 is_management_subcommand() {
   local token="${1:-}"
   case "$token" in
-    ps|ls|info|inspect|logs|cd|stop|rm|commit|alias|-h|--help|help)
+    ps|ls|info|inspect|logs|cd|stop|rm|commit|alias|t3|-h|--help|help)
       return 0
       ;;
     *)
@@ -2317,6 +2404,9 @@ main() {
       ;;
     commit)
       cmd_commit "$@"
+      ;;
+    t3)
+      cmd_t3 "$@"
       ;;
     alias)
       cmd_alias "$@"

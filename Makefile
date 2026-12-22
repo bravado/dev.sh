@@ -18,3 +18,12 @@ CMD=bash
 DOCKER_ARGS="-it"
 run:
 	docker run ${DOCKER_ARGS} ${DOCKER_IMAGE}:${GIT_BRANCH} bash
+
+# T3 is deliberately excluded from the default image.
+.PHONY: build-t3 test-t3
+T3_IMAGE ?= bravado/dev.sh:t3
+build-t3:
+	docker build --build-arg WITH_T3=true -t $(T3_IMAGE) .
+
+test-t3:
+	python3 scripts/test-t3.py
